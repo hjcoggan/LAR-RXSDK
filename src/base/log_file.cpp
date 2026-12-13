@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <limits>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -108,6 +109,9 @@ std::filesystem::path NextRun(const std::filesystem::path& folder, std::string_v
       highest = std::max(highest, *run);
     }
   }
+  if (highest == std::numeric_limits<i32>::max()) {
+    return {};
+  }
   return folder / rex::string::to_path(std::format("{}_{:03d}.log", name, highest + 1));
 }
 
@@ -133,6 +137,9 @@ std::filesystem::path ResolveLogFile(const LogFileConfig& config) {
   std::error_code ec;
   std::filesystem::create_directories(folder, ec);
   const std::filesystem::path next = NextRun(folder, name);
+  if (next.empty()) {
+    return {};
+  }
   if (config.folder_budget > 0 || config.folder_sessions > 0) {
     PruneFolder(folder, std::format("{}_", name), config.folder_budget, config.folder_sessions);
   }

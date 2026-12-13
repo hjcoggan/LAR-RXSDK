@@ -376,6 +376,28 @@ REX_TEST_CASE("pruning all old runs does not reuse their session number", "[base
   CHECK(ReadFile(logs / "harness_013.log").find("current session") != std::string::npos);
 }
 
+REX_TEST_CASE("session numbering does not overflow or delete at the numeric limit", "[base][logger]") {
+  for (const bool exhausted : {false, true}) {
+    ResetLogger();
+    rex::test::TempFolder folder("rex_logger_number_");
+    const auto logs = folder.path / "logs";
+    std::filesystem::create_directories(logs);
+    const auto previous = logs / (exhausted ? "harness_2147483647.log" : "harness_2147483646.log");
+    std::ofstream(previous) << "old run";
+    HarnessApp app(folder.path);
+    REQUIRE(app.Start({"--log.folder_sessions=1"}));
+    REXLOG_INFO("current session");
+    app.Finish();
+    if (exhausted) {
+      CHECK(ReadFile(previous) == "old run");
+      CHECK(LogFiles(folder.path).size() == 1);
+    } else {
+      CHECK_FALSE(std::filesystem::exists(previous));
+      CHECK(ReadFile(logs / "harness_2147483647.log").find("current session") != std::string::npos);
+    }
+  }
+}
+
 REX_TEST_CASE("session cap reserves space for errors and crash lines", "[base][logger]") {
   for (const bool absolute : {false, true}) {
     ResetLogger();
