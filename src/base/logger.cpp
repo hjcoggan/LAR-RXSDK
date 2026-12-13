@@ -11,6 +11,7 @@
 #include <thread>
 #include <utility>
 
+#include <spdlog/details/file_helper.h>
 #include <spdlog/details/log_msg.h>
 #include <spdlog/logger.h>
 #include <spdlog/pattern_formatter.h>
@@ -227,6 +228,57 @@ class ConsumerSink final : public spdlog::sinks::base_sink<spdlog::details::null
  private:
   ILogSink& target_;
   const u64& sequence_;
+};
+
+// Keep a bounded reserve for errors and the crash category after ordinary lines stop.
+class CappedFileSink final : public spdlog::sinks::base_sink<std::mutex> {
+ public:
+  CappedFileSink(const spdlog::filename_t& path, u64 budget)
+      : budget_(budget), limit_(budget + 1000000) {
+    file_.open(path, false);
+    written_ = file_.size();
+  }
+
+ protected:
+  void sink_it_(const spdlog::details::log_msg& message) override {
+    const bool emergency =
+        message.level >= spdlog::level::err || message.logger_name == "larecomp_crash";
+    if (!emergency && (capped_ || written_ >= budget_)) {
+      Notice();
+      return;
+    }
+    spdlog::memory_buf_t line;
+    formatter_->format(message, line);
+    const u64 limit = emergency ? limit_ - (capped_ ? 0 : kNotice.size()) : budget_;
+    if (written_ > limit || line.size() > limit - written_) {
+      if (!emergency) Notice();
+      return;
+    }
+    file_.write(line);
+    written_ += line.size();
+    if (written_ >= budget_) Notice();
+  }
+
+  void flush_() override { file_.flush(); }
+
+ private:
+  void Notice() {
+    if (capped_) return;
+    capped_ = true;
+    if (written_ > limit_ || kNotice.size() > limit_ - written_) return;
+    spdlog::memory_buf_t line;
+    line.append(kNotice.data(), kNotice.data() + kNotice.size());
+    file_.write(line);
+    written_ += line.size();
+  }
+
+  static constexpr std::string_view kNotice =
+      "Log file size limit reached; ordinary lines are no longer written.\n";
+  spdlog::details::file_helper file_;
+  u64 budget_;
+  u64 limit_;
+  u64 written_ = 0;
+  bool capped_ = false;
 };
 
 }  // namespace
@@ -757,7 +809,12 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
     SetCrashFile({});
     if (const auto path = log::ResolveLogFile(config); !path.empty()) {
       try {
-        auto opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
+        std::shared_ptr<spdlog::sinks::sink> opened;
+        if (const i64 cap = owner.session_budget.Get(); cap > 0) {
+          opened = std::make_shared<log::CappedFileSink>(path.native(), static_cast<u64>(cap));
+        } else {
+          opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
+        }
         opened->set_formatter(log::MakeFormatter(pattern));
         file = std::move(opened);
         SetCrashFile(path);

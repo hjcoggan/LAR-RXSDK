@@ -35,6 +35,9 @@
 
 REXLOG_CATEGORY(logtest, "Logger test category")
 REXLOG_TABLE(kLogTestTable, logtest)
+REXLOG_CATEGORY(larecomp_crash, "Crash report test category")
+REXLOG_TABLE(kCrashTestTable, larecomp_crash)
+#define LARECOMP_CRASH_ERROR(...) REXLOG_CAT_ERROR(::rex::log::larecomp_crash, __VA_ARGS__)
 
 namespace {
 
@@ -335,6 +338,44 @@ REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files al
     CHECK(ReadFile(logs / name) == "untouched");
   }
   CHECK(ReadFile(logs / "harness_013.log").find("current session") != std::string::npos);
+}
+
+REX_TEST_CASE("session cap reserves space for errors and crash lines", "[base][logger]") {
+  for (const bool absolute : {false, true}) {
+    ResetLogger();
+    REQUIRE(REX_LOGGER().AddCategories(rex::log::kCrashTestTable));
+    rex::test::TempFolder folder("rex_logger_cap_");
+    const auto named = folder.path / "explicit.log";
+    std::vector<std::string> args{"--log.session_budget=4096", "--log.console=false",
+                                  "--log.debugger=false", "--log.pattern=%v",
+                                  "--log.categories.larecomp_crash=trace"};
+    if (absolute) args.push_back("--log.file_name=" + named.string());
+    HarnessApp app(folder.path);
+    REQUIRE(app.Start(args));
+    for (int i = 0; i < 100; ++i) REXLOG_INFO("ordinary {} {}", i, std::string(100, 'a'));
+    REXLOG_INFO("ordinary after the cap");
+    REXLOG_ERROR("ordinary-category error after the cap");
+    REXLOG_CAT_TRACE(::rex::log::larecomp_crash, "crash trace after the cap");
+    LARECOMP_CRASH_ERROR("crash error after the cap");
+    REXLOG_ERROR("oversized {}", std::string(1000000, 'b'));
+    app.Finish();
+    const auto files = LogFiles(folder.path);
+    if (!absolute) REQUIRE(files.size() == 1);
+    const auto file = absolute ? named : files[0];
+    const auto text = ReadFile(file);
+    const std::string notice = "Log file size limit reached; ordinary lines are no longer written.";
+    REQUIRE(text.find(notice) != std::string::npos);
+    CHECK(text.find(notice) == text.rfind(notice));
+    CHECK(text.find("ordinary 0 ") != std::string::npos);
+    CHECK(text.find("ordinary after the cap") == std::string::npos);
+    CHECK(text.find("ordinary-category error after the cap") != std::string::npos);
+    CHECK(text.find("crash trace after the cap") != std::string::npos);
+    CHECK(text.find("crash error after the cap") != std::string::npos);
+    CHECK(text.find("oversized ") == std::string::npos);
+    CHECK(text.size() <= 4096 + 1000000);
+    REX_LOGGER().RemoveCategories(rex::log::kCrashTestTable);
+  }
+  ResetLogger();
 }
 
 REX_TEST_CASE("the buffer before the file keeps 65536 lines and counts the rest",
