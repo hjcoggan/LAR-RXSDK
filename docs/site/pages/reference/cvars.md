@@ -72,6 +72,8 @@ Every program has these settings. Declared by [`Logger`](../app/logging.md). Eac
 | `log.file` | `bool` | `true` | init only | Log to a file under `app.log_root`. |
 | `log.file_name` | `string` | `""` | init only | Name of the log file. When empty, the file has the name of the program. See [Logging](../app/logging.md#settings). |
 | `log.folder_budget` | `i64` | `0` | init only | Bytes of old log files to keep. When 0, the logger keeps all of them. 0 to 9007199254740992. |
+| `log.folder_sessions` | `i32` | `0` | init only | Maximum numbered sessions, including the new one. 0 keeps all sessions; otherwise 1 to 1000000. |
+| `log.session_budget` | `i64` | `0` | init only | Bytes for ordinary lines in one file; 0 means no limit. Error and crash lines have a 1000000-byte reserve, and POSIX crash writes can exceed the cap. 0 to 9007199254740992. |
 | `log.pattern` | `string` | `"%^%Y-%m-%d %H:%M:%S.%e %Q %-10n %j %v%$"` | init only | Layout of each line, an spdlog pattern. `%Q` is the level letter and `%j` the thread. |
 | `log.color` | `bool` | `false` | init only | Color the terminal output. |
 
