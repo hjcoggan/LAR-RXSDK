@@ -312,6 +312,26 @@ REX_TEST_CASE("folder_budget prunes older runs", "[base][logger]") {
   REQUIRE(files[0].filename() == "harness_002.log");
 }
 
+REX_TEST_CASE("folder byte and session limits apply together", "[base][logger]") {
+  ResetLogger();
+  rex::test::TempFolder folder("rex_logger_");
+  const auto logs = folder.path / "logs";
+  std::filesystem::create_directories(logs);
+  const auto old = logs / "harness_001.log";
+  const auto recent = logs / "harness_002.log";
+  std::ofstream(old).close();
+  std::ofstream(recent).close();
+  std::filesystem::resize_file(old, 60000001);
+  std::filesystem::resize_file(recent, 40000000);
+  HarnessApp app(folder.path);
+  REQUIRE(app.Start({"--log.folder_budget=100000000", "--log.folder_sessions=10"}));
+  REXLOG_INFO("new session");
+  app.Finish();
+  CHECK_FALSE(std::filesystem::exists(old));
+  CHECK(std::filesystem::file_size(recent) == 40000000);
+  CHECK(ReadFile(logs / "harness_003.log").find("new session") != std::string::npos);
+}
+
 REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files alone", "[base][logger]") {
   ResetLogger();
   rex::test::TempFolder folder("rex_logger_");
