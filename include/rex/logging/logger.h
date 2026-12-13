@@ -230,6 +230,9 @@ class REX_API Logger final : public SettingOwner, public ILogger {
   REX_SETTING(i64, folder_budget, 0,
               "Bytes of old log files to keep. When 0, the logger keeps all of them",
               Range{0, 9007199254740992.0}, kInitOnly);
+  REX_SETTING(i32, folder_sessions, 0,
+              "Maximum numbered sessions including the new one, or 0 for no limit",
+              Range{0, 1000000}, kInitOnly);
   REX_SETTING(std::string, pattern, "%^%Y-%m-%d %H:%M:%S.%e %Q %-10n %j %v%$",
               "Layout of each line, an spdlog pattern with %Q for the level letter and %j for the "
               "thread",

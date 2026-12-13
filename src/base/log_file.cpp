@@ -39,6 +39,9 @@ std::optional<i32> RunNumber(const std::filesystem::path& file, std::string_view
   std::string_view digits(stem);
   digits.remove_prefix(prefix.size());
   digits = digits.substr(0, digits.find('.'));
+  if (digits.size() < 3 || !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
+    return std::nullopt;
+  }
   i32 number = 0;
   const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
   if (error != std::errc() || end != digits.data() + digits.size()) {
@@ -47,7 +50,8 @@ std::optional<i32> RunNumber(const std::filesystem::path& file, std::string_view
   return number;
 }
 
-void PruneFolder(const std::filesystem::path& folder, std::string_view prefix, u64 budget) {
+void PruneFolder(const std::filesystem::path& folder, std::string_view prefix, u64 budget,
+                 u32 max_sessions) {
   std::map<i32, std::vector<std::filesystem::path>> runs;
   u64 total = 0;
   std::error_code ec;
@@ -70,16 +74,21 @@ void PruneFolder(const std::filesystem::path& folder, std::string_view prefix, u
     runs[*run].push_back(entry.path());
     total += bytes;
   }
+  size_t remaining = runs.size();
   for (const auto& files : runs | std::views::values) {
-    if (total <= budget) {
+    if ((budget == 0 || total <= budget) && (max_sessions == 0 || remaining < max_sessions)) {
       break;
     }
+    bool removed_run = true;
     for (const auto& file : files) {
       const u64 bytes = std::filesystem::file_size(file, ec);
       if (!ec && std::filesystem::remove(file, ec)) {
         total -= bytes;
+      } else {
+        removed_run = false;
       }
     }
+    if (removed_run) --remaining;
   }
 }
 
@@ -124,8 +133,8 @@ std::filesystem::path ResolveLogFile(const LogFileConfig& config) {
   std::error_code ec;
   std::filesystem::create_directories(folder, ec);
   const std::filesystem::path next = NextRun(folder, name);
-  if (config.folder_budget > 0) {
-    PruneFolder(folder, std::format("{}_", name), config.folder_budget);
+  if (config.folder_budget > 0 || config.folder_sessions > 0) {
+    PruneFolder(folder, std::format("{}_", name), config.folder_budget, config.folder_sessions);
   }
   return next;
 }

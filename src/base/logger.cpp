@@ -747,6 +747,7 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
     config.path = named;
   }
   config.folder_budget = static_cast<u64>(owner.folder_budget.Get());
+  config.folder_sessions = static_cast<u32>(owner.folder_sessions.Get());
   const std::chrono::seconds interval(owner.flush_interval.Get());
 
   std::string file_error;

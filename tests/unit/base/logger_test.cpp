@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <chrono>
 #include <random>
@@ -306,6 +307,34 @@ REX_TEST_CASE("folder_budget prunes older runs", "[base][logger]") {
   const auto files = LogFiles(folder.path);
   REQUIRE(files.size() == 1);
   REQUIRE(files[0].filename() == "harness_002.log");
+}
+
+REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files alone", "[base][logger]") {
+  ResetLogger();
+  rex::test::TempFolder folder("rex_logger_");
+  const auto logs = folder.path / "logs";
+  std::filesystem::create_directories(logs);
+  for (int i = 1; i <= 12; ++i) {
+    std::ofstream(logs / std::format("harness_{:03d}.log", i)) << "old run";
+  }
+  std::ofstream(logs / "harness_001.extra.log") << "same session";
+  for (const char* name : {"other_001.log", "harness_1.log", "harness_backup.log",
+                           "harness_001.txt"}) {
+    std::ofstream(logs / name) << "untouched";
+  }
+  HarnessApp app(folder.path);
+  REQUIRE(app.Start({"--log.folder_sessions=10"}));
+  REXLOG_INFO("current session");
+  app.Finish();
+  for (int i = 1; i <= 12; ++i) {
+    CHECK(std::filesystem::exists(logs / std::format("harness_{:03d}.log", i)) == (i >= 4));
+  }
+  CHECK_FALSE(std::filesystem::exists(logs / "harness_001.extra.log"));
+  for (const char* name : {"other_001.log", "harness_1.log", "harness_backup.log",
+                           "harness_001.txt"}) {
+    CHECK(ReadFile(logs / name) == "untouched");
+  }
+  CHECK(ReadFile(logs / "harness_013.log").find("current session") != std::string::npos);
 }
 
 REX_TEST_CASE("the buffer before the file keeps 65536 lines and counts the rest",
