@@ -342,7 +342,8 @@ REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files al
   }
   std::ofstream(logs / "harness_001.extra.log") << "same session";
   for (const char* name : {"other_001.log", "harness_1.log", "harness_backup.log",
-                           "harness_001.txt"}) {
+                           "harness_001.txt", "harness_001extra.log",
+                           "harness_999999999999999999999.log"}) {
     std::ofstream(logs / name) << "untouched";
   }
   HarnessApp app(folder.path);
@@ -354,9 +355,24 @@ REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files al
   }
   CHECK_FALSE(std::filesystem::exists(logs / "harness_001.extra.log"));
   for (const char* name : {"other_001.log", "harness_1.log", "harness_backup.log",
-                           "harness_001.txt"}) {
+                           "harness_001.txt", "harness_001extra.log",
+                           "harness_999999999999999999999.log"}) {
     CHECK(ReadFile(logs / name) == "untouched");
   }
+  CHECK(ReadFile(logs / "harness_013.log").find("current session") != std::string::npos);
+}
+
+REX_TEST_CASE("pruning all old runs does not reuse their session number", "[base][logger]") {
+  ResetLogger();
+  rex::test::TempFolder folder("rex_logger_");
+  const auto logs = folder.path / "logs";
+  std::filesystem::create_directories(logs);
+  std::ofstream(logs / "harness_012.log") << "old run";
+  HarnessApp app(folder.path);
+  REQUIRE(app.Start({"--log.folder_budget=1"}));
+  REXLOG_INFO("current session");
+  app.Finish();
+  CHECK_FALSE(std::filesystem::exists(logs / "harness_012.log"));
   CHECK(ReadFile(logs / "harness_013.log").find("current session") != std::string::npos);
 }
 
