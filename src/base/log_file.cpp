@@ -40,7 +40,8 @@ std::optional<i32> RunNumber(const std::filesystem::path& file, std::string_view
   std::string_view digits(stem);
   digits.remove_prefix(prefix.size());
   digits = digits.substr(0, digits.find('.'));
-  if (digits.size() < 3 || !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
+  if (digits.size() < 3 ||
+      !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
     return std::nullopt;
   }
   i32 number = 0;

@@ -332,7 +332,8 @@ REX_TEST_CASE("folder byte and session limits apply together", "[base][logger]")
   CHECK(ReadFile(logs / "harness_003.log").find("new session") != std::string::npos);
 }
 
-REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files alone", "[base][logger]") {
+REX_TEST_CASE("session limit keeps the newest runs and leaves unrelated files alone",
+              "[base][logger]") {
   ResetLogger();
   rex::test::TempFolder folder("rex_logger_");
   const auto logs = folder.path / "logs";
@@ -376,7 +377,8 @@ REX_TEST_CASE("pruning all old runs does not reuse their session number", "[base
   CHECK(ReadFile(logs / "harness_013.log").find("current session") != std::string::npos);
 }
 
-REX_TEST_CASE("session numbering does not overflow or delete at the numeric limit", "[base][logger]") {
+REX_TEST_CASE("session numbering does not overflow or delete at the numeric limit",
+              "[base][logger]") {
   for (const bool exhausted : {false, true}) {
     ResetLogger();
     rex::test::TempFolder folder("rex_logger_number_");
@@ -436,7 +438,8 @@ REX_TEST_CASE("session cap reserves space for errors and crash lines", "[base][l
   ResetLogger();
 }
 
-REX_TEST_CASE("oversized explicitly named logs rotate without losing the original on failure", "[base][logger]") {
+REX_TEST_CASE("oversized explicitly named logs rotate without losing the original on failure",
+              "[base][logger]") {
   for (const int scenario : {0, 1, 2}) {
     ResetLogger();
     rex::test::TempFolder folder("rex_logger_rotate_");
@@ -452,7 +455,8 @@ REX_TEST_CASE("oversized explicitly named logs rotate without losing the origina
     HarnessApp app(folder.path);
     REQUIRE(app.Start({"--log.file_name=" + named.string(), "--log.session_budget=4096",
                        "--log.console=false", "--log.debugger=false", "--log.pattern=%v"}));
-    for (int i = 0; i < (scenario == 0 ? 100 : 1); ++i) REXLOG_INFO("rotation line {} {}", i, std::string(100, 'y'));
+    for (int i = 0; i < (scenario == 0 ? 100 : 1); ++i)
+      REXLOG_INFO("rotation line {} {}", i, std::string(100, 'y'));
     app.Finish();
     if (scenario == 0) {
       CHECK(ReadFile(old) == original);

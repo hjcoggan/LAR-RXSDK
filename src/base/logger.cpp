@@ -827,8 +827,9 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
         }
         if (ec) {
           open_file = false;
-          file_warning = std::format("log file {} could not be rotated or inspected ({}); no file log for this session",
-                                     rex::string::PathToUTF8(path), ec.message());
+          file_warning = std::format(
+              "log file {} could not be rotated or inspected ({}); no file log for this session",
+              rex::string::PathToUTF8(path), ec.message());
         }
       }
       try {
