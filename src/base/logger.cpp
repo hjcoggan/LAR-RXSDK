@@ -232,6 +232,9 @@ class ConsumerSink final : public spdlog::sinks::base_sink<spdlog::details::null
 };
 
 // Keep a bounded reserve for errors and the crash category after ordinary lines stop.
+// POSIX crash reporters can append outside this sink. From their code, not a measurement:
+// LARecomp's Linux reporter emits at most 67 records of 1,152 bytes (77,184 bytes), and the
+// SDK reporter at most 96 records of 513 bytes (49,248 bytes). Each record may contain newlines.
 class CappedFileSink final : public spdlog::sinks::base_sink<std::mutex> {
  public:
   CappedFileSink(const spdlog::filename_t& path, u64 budget)
