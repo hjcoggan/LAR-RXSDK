@@ -1,4 +1,5 @@
 #include "base/logger.h"
+#include "base/platform/host_file_sync.h"
 
 #include <algorithm>
 #include <array>
@@ -803,22 +804,43 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
   const std::chrono::seconds interval(owner.flush_interval.Get());
 
   std::string file_error;
+  std::string file_warning;
   {
     std::lock_guard lock(sinks_mutex);
     file.reset();
     SetCrashFile({});
     if (const auto path = log::ResolveLogFile(config); !path.empty()) {
-      try {
-        std::shared_ptr<spdlog::sinks::sink> opened;
-        if (const i64 cap = owner.session_budget.Get(); cap > 0) {
-          opened = std::make_shared<log::CappedFileSink>(path.native(), static_cast<u64>(cap));
-        } else {
-          opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
+      bool open_file = true;
+      const i64 cap = owner.session_budget.Get();
+      if (!config.path.empty() && cap > 0) {
+        std::error_code ec;
+        const auto bytes = std::filesystem::file_size(path, ec);
+        if (!ec && bytes > static_cast<u64>(cap)) {
+          auto previous = path;
+          previous += ".old";
+          ec = platform::detail::ReplaceHostFile(path, previous, false);
+        } else if (ec == std::errc::no_such_file_or_directory) {
+          ec.clear();
         }
-        opened->set_formatter(log::MakeFormatter(pattern));
-        file = std::move(opened);
-        SetCrashFile(path);
-        Replay(*file, true);
+        if (ec) {
+          open_file = false;
+          file_warning = std::format("log file {} could not be rotated or inspected ({}); no file log for this session",
+                                     rex::string::PathToUTF8(path), ec.message());
+        }
+      }
+      try {
+        if (open_file) {
+          std::shared_ptr<spdlog::sinks::sink> opened;
+          if (cap > 0) {
+            opened = std::make_shared<log::CappedFileSink>(path.native(), static_cast<u64>(cap));
+          } else {
+            opened = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), false);
+          }
+          opened->set_formatter(log::MakeFormatter(pattern));
+          file = std::move(opened);
+          SetCrashFile(path);
+          Replay(*file, true);
+        }
       } catch (const std::exception&) {
         file_error = std::format("log file {} could not be opened", rex::string::PathToUTF8(path));
       }
@@ -835,6 +857,9 @@ Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
   }
   if (interval.count() > 0) {
     StartFlusher(interval);
+  }
+  if (!file_warning.empty()) {
+    std::fprintf(stderr, "%s\n", file_warning.c_str());
   }
   if (!file_error.empty()) {
     REXLOG_ERROR("{}", file_error);

@@ -436,6 +436,42 @@ REX_TEST_CASE("session cap reserves space for errors and crash lines", "[base][l
   ResetLogger();
 }
 
+REX_TEST_CASE("oversized explicitly named logs rotate without losing the original on failure", "[base][logger]") {
+  for (const int scenario : {0, 1, 2}) {
+    ResetLogger();
+    rex::test::TempFolder folder("rex_logger_rotate_");
+    const auto named = folder.path / "explicit.log";
+    const auto old = folder.path / "explicit.log.old";
+    const std::string original(scenario == 1 ? 200 : 8192, 'x');
+    std::ofstream(named, std::ios::binary) << original;
+    if (scenario == 2) {
+      std::filesystem::create_directory(old);  // Replacing a directory must fail on every platform.
+    } else {
+      std::ofstream(old, std::ios::binary) << "earlier generation";
+    }
+    HarnessApp app(folder.path);
+    REQUIRE(app.Start({"--log.file_name=" + named.string(), "--log.session_budget=4096",
+                       "--log.console=false", "--log.debugger=false", "--log.pattern=%v"}));
+    for (int i = 0; i < (scenario == 0 ? 100 : 1); ++i) REXLOG_INFO("rotation line {} {}", i, std::string(100, 'y'));
+    app.Finish();
+    if (scenario == 0) {
+      CHECK(ReadFile(old) == original);
+      const auto current = ReadFile(named);
+      CHECK(current.find("rotation line") != std::string::npos);
+      CHECK(current.find("Log file size limit reached") != std::string::npos);
+      CHECK(current.size() <= 4096 + 1000000);
+      CHECK(current.find(original) == std::string::npos);
+    } else if (scenario == 1) {
+      CHECK(ReadFile(named).starts_with(original));
+      CHECK(ReadFile(named).find("rotation line") != std::string::npos);
+      CHECK(ReadFile(old) == "earlier generation");
+    } else {
+      CHECK(ReadFile(named) == original);
+      CHECK(std::filesystem::is_directory(old));
+    }
+  }
+}
+
 REX_TEST_CASE("the buffer before the file keeps 65536 lines and counts the rest",
               "[base][logger]") {
   ResetLogger();
