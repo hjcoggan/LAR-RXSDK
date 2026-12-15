@@ -326,7 +326,7 @@ REX_TEST_CASE("modules: the PE header stays in host memory until the sections ar
   });
 }
 
-REX_TEST_CASE("modules: a patch changes the image before the sections are copied",
+REX_TEST_CASE("modules: an adjacent patch does not change the image",
               "[kernel][module]") {
   KernelFixture fixture(PopulatePatched);
   fixture.RunOnGuestThread([](Caller& c) {
@@ -337,17 +337,17 @@ REX_TEST_CASE("modules: a patch changes the image before the sections are copied
     REQUIRE(first);
     const u8* image = StateOf(runtime).GetAddressSpace()->TranslateVirtual(kImageBase);
     CHECK(std::all_of(image, image + kHeaderSize, [](u8 byte) { return byte == 0; }));
-    CHECK(image[kPatchCopyOffset] == 'M');
-    CHECK(image[kPatchCopyOffset + 1] == 'Z');
+    CHECK(image[kPatchCopyOffset] == 0);
+    CHECK(image[kPatchCopyOffset + 1] == 0);
     CHECK(std::all_of(image + kMarkerOffset, image + kMarkerOffset + 0x10,
-                      [](u8 byte) { return byte == 0; }));
+                      [](u8 byte) { return byte == 0xCD; }));
     CHECK(image[kMarkerOffset + 0x10] == 0xCD);
     CHECK(CallFunction(runtime) == kResultA);
     modules.UnloadUserModule(*first);
   });
 }
 
-REX_TEST_CASE("modules: a patched module reads its section table from the patched image",
+REX_TEST_CASE("modules: an adjacent patch does not change the section table",
               "[kernel][module]") {
   KernelFixture fixture(PopulatePatchedSectionName);
   fixture.RunOnGuestThread([](Caller& c) {
@@ -361,7 +361,7 @@ REX_TEST_CASE("modules: a patched module reads its section table from the patche
     const auto& pe = module->GetXEX()->GetPE();
     CHECK(pe.header_size == kHeaderSize);
     REQUIRE(pe.sections.size() == 1);
-    CHECK(std::string(pe.sections[0].name).empty());
+    CHECK(std::string(pe.sections[0].name) == ".text");
 
     const u8* image = StateOf(runtime).GetAddressSpace()->TranslateVirtual(kImageBase);
     CHECK(std::all_of(image, image + kHeaderSize, [](u8 byte) { return byte == 0; }));

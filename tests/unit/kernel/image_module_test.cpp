@@ -11,7 +11,9 @@
 
 #include "rex_test.h"
 
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -21,10 +23,17 @@
 #include <vector>
 
 #include <rex/kernel/recompiled_module.h>
+#include <rex/kernel/heap.h>
+#include <rex/logging/logger.h>
+#include <rex/filesystem/file_system_factory.h>
+#include <rex/kernel/types/xex.h>
 #include <rex/kernel/title_paths.h>
 #include <rex/kernel/title_runtime.h>
 
 #include "base/module_group.h"
+#include "filesystem/xex_image.h"
+#include "filesystem/memory_provider.h"
+#include "kernel/title_state.h"
 #include "kernel/title_fixture.h"
 #include "kernel/title_image.h"
 #include "temp_folder.h"
@@ -166,6 +175,85 @@ REX_TEST_CASE_METHOD(ImageTitle,
   REQUIRE(loaded);
   CHECK(calls == 1);
   CHECK(seen == digest);
+}
+
+REX_TEST_CASE_METHOD(ImageTitle, "A title ignores an adjacent executable patch", "[kernel][filesystem]") {
+  const Digest digest = DigestFrom(0x01);
+  rex::test::WriteTitle(folder.path / "game", digest);
+  const auto base_path = folder.path / "game/default.xex";
+  const auto patch_path = folder.path / "game/default.xexp";
+  auto read = [](const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::vector<rex::u8>(std::istreambuf_iterator<char>(in), {});
+  };
+  const auto base_file = read(base_path);
+  auto base = rex::filesystem::XEXImage::Parse(base_file);
+  REQUIRE(base);
+  const u32 offset = (u32(base_file[0x10]) << 24 | u32(base_file[0x11]) << 16 |
+                      u32(base_file[0x12]) << 8 | u32(base_file[0x13])) + 0x114;
+  const Digest patched_digest = DigestFrom(0x40);
+  const auto stream = rex::test::LZXStoredStream(patched_digest);
+  auto descriptor = rex::test::BuildPatchDescriptor(*base);
+  descriptor.resize(0x4C + 12, 0);
+  rex::test::PutBE32(descriptor, 0x50, offset);
+  rex::test::PutBE16(descriptor, 0x54, static_cast<u16>(patched_digest.size()));
+  rex::test::PutBE16(descriptor, 0x56, static_cast<u16>(stream.size()));
+  descriptor.insert(descriptor.end(), stream.begin(), stream.end());
+  descriptor.resize(descriptor.size() + 12, 0);
+  rex::test::PutBE32(descriptor, 0, static_cast<u32>(descriptor.size()));
+  rex::test::XEXSpec patch_spec;
+  patch_spec.module_flags = rex::kernel::kXEXModulePatchDelta;
+  patch_spec.compression = rex::kernel::kXEXCompressionDelta;
+  patch_spec.patch_descriptor = descriptor;
+  patch_spec.patch_body = rex::test::BuildPatchBody(0x1100, 0x1010);
+  const auto patch_file = rex::test::BuildXEX(patch_spec);
+  auto patch = rex::filesystem::XEXImage::Parse(patch_file);
+  REQUIRE(patch);
+  auto patched = base->ApplyHeaderDelta(*patch);
+  REQUIRE(patched);
+  REQUIRE((*patched)->GetSecurity().section_digest == patched_digest);
+  {
+    std::ofstream out(patch_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(patch_file.data()),
+              static_cast<std::streamsize>(patch_file.size()));
+  }
+  rex::filesystem::test::MemoryProvider provider;
+  provider.AddFile("default.xex", std::string(base_file.begin(), base_file.end()));
+  provider.AddFile("default.xexp", std::string(patch_file.begin(), patch_file.end()));
+  auto* files = REX_FILES();
+  REQUIRE(files);
+  auto provider_digest = files->ReadImageDigest(provider, "default.xex");
+  REQUIRE(provider_digest);
+  CHECK(*provider_digest == digest);
+
+  rex::kernel::RecompiledModule code("test_code", rex::test::MakeTitleImage(nullptr, digest));
+  rex::kernel::TitleRuntime title;
+  Digest seen{};
+  REQUIRE(title.SetImageSelector(
+      [&](const rex::kernel::ImageQuery& query) -> rex::Result<rex::kernel::IRecompiledImage*> {
+        seen = query.section_digest;
+        return static_cast<rex::kernel::IRecompiledImage*>(&code);
+      }));
+  rex::log::LogCaptureSink sink;
+  auto guard = REX_LOGGER().AddSink(sink);
+  const auto mark = sink.GetLatestSequence();
+  const auto loaded = title.Load();
+  INFO((loaded ? std::string() : loaded.error().message));
+  REQUIRE(loaded);
+  CHECK(seen == digest);
+  auto mounted_digest = files->ReadImageDigest(*StateOf(title).GetFileSystem(), "game:\\default.xex");
+  REQUIRE(mounted_digest);
+  CHECK(*mounted_digest == digest);
+  const u8* image = StateOf(title).GetAddressSpace()->TranslateVirtual(rex::test::kTitleImageBase);
+  CHECK(image[0x1100] == 0);  // The patch would copy the PE signature here.
+  CHECK(image[0x1101] == 0);
+  CHECK(read(patch_path) == patch_file);
+  std::vector<rex::log::CapturedMessage> messages;
+  sink.CopySince(mark, messages);
+  CHECK(std::ranges::count_if(messages, [](const auto& message) {
+    return message.text.find("game patch file") != std::string::npos &&
+           message.text.find("is ignored") != std::string::npos;
+  }) == 1);
 }
 
 REX_TEST_CASE("A runtime with no image selector loads in tool mode", "[kernel]") {

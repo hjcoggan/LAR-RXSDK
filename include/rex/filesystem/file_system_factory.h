@@ -99,9 +99,8 @@ REX_DECLARE_INTERFACE(IFileSystemFactory, 4)
       const std::filesystem::path& path) = 0;
 
   /**
-   * Reads the section digest of an executable in a game source, from its headers. When the
-   * source holds a title update beside it, the entry path with p appended, the digest is that
-   * of the updated executable.
+   * Reads the section digest of the base executable in a game source, from its headers.
+   * A patch file beside the executable is ignored.
    *
    * @param source The game files.
    * @param entry The path of the executable in the source, such as default.xex.

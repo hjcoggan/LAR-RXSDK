@@ -138,28 +138,6 @@ X_STATUS ModuleObject::LoadFromFile(TitleRuntime& owning_runtime, std::string_vi
     return result;
   }
 
-  if (auto patch_entry = fs->Stat(path + "p")) {
-    auto patch_path = patch_entry->absolute_path;
-
-    REXSYS_DEBUG("Loading XEX patch from {}", patch_path);
-
-    ModuleObject patch_module(&owning_runtime, ModuleType::kUser);
-    result = patch_module.LoadFromFile(owning_runtime, patch_path);
-    if (!result) {
-      result = patch_module.GetXEX() && GetXEX() ? patch_module.GetXEX()->ApplyPatch(GetXEX())
-                                                 : X_STATUS_UNSUCCESSFUL;
-      if (result) {
-        REXSYS_ERROR("Failed to apply XEX patch, status {}", result);
-      }
-    } else {
-      REXSYS_ERROR("Failed to load XEX patch, status {}", result);
-    }
-
-    if (result) {
-      return X_STATUS_UNSUCCESSFUL;
-    }
-  }
-
   return LoadXEXContinue(owning_runtime, *this);
 }
 

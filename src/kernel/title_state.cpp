@@ -827,6 +827,9 @@ Result<void> TitleState::Load() {
     if (!GetFileSystem()->Stat(image)) {
       return fail(std::format("Entrypoint XEX {} was not found", image));
     }
+    if (GetFileSystem()->Stat(image + "p")) {
+      REXSYS_INFO("The game patch file {} is ignored; the base executable is used", image + "p");
+    }
     if (auto loaded = LoadXEXImage(image); !loaded) {
       return fail(std::format("Failed to load XEX ({}), {}", image, loaded.error().message));
     }

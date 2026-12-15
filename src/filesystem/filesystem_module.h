@@ -91,9 +91,7 @@ class FileSystemModule final : public Module, public IFileSystemFactory {
                             return file->Read(buffer, offset);
                           }};
     };
-    const std::string patch_path = std::string(entry) + "p";
-    return ReadDigest(open, entry,
-                      source.Stat(patch_path) ? std::string_view(patch_path) : std::string_view());
+    return ReadDigest(open, entry);
   }
 
   Result<std::array<u8, 0x14>> ReadImageDigest(IFileSystem& files, std::string_view path) override {
@@ -107,9 +105,7 @@ class FileSystemModule final : public Module, public IFileSystemFactory {
                             return file->Read(buffer, offset);
                           }};
     };
-    const std::string patch_path = std::string(path) + "p";
-    return ReadDigest(open, path,
-                      files.Stat(patch_path) ? std::string_view(patch_path) : std::string_view());
+    return ReadDigest(open, path);
   }
 
  private:
@@ -147,8 +143,7 @@ class FileSystemModule final : public Module, public IFileSystemFactory {
   }
 
   template <typename Open>
-  static Result<std::array<u8, 0x14>> ReadDigest(Open& open, std::string_view path,
-                                                 std::string_view patch_path) {
+  static Result<std::array<u8, 0x14>> ReadDigest(Open& open, std::string_view path) {
     auto source = open(path);
     if (!source) {
       return Err<std::array<u8, 0x14>>(source.error());
@@ -157,22 +152,7 @@ class FileSystemModule final : public Module, public IFileSystemFactory {
     if (!image) {
       return Err<std::array<u8, 0x14>>(image.error());
     }
-    if (patch_path.empty()) {
-      return image->GetSecurity().section_digest;
-    }
-    auto patch_source = open(patch_path);
-    if (!patch_source) {
-      return Err<std::array<u8, 0x14>>(patch_source.error());
-    }
-    auto patch = ReadHeaders(*patch_source);
-    if (!patch) {
-      return Err<std::array<u8, 0x14>>(patch.error());
-    }
-    auto patched = image->ApplyHeaderDelta(*patch);
-    if (!patched) {
-      return Err<std::array<u8, 0x14>>(patched.error());
-    }
-    return (*patched)->GetSecurity().section_digest;
+    return image->GetSecurity().section_digest;
   }
 
   ILogger* logger_ = nullptr;
