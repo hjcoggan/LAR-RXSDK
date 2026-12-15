@@ -388,6 +388,9 @@ PacketFrame XMAContext::GetPacketInfo(u8* packet, u32 frame_offset) {
   while (true) {
     if (stream.GetBitsRemaining() < kBitsPerFrameHeader) {
       has_split_header_frame = stream.GetBitsRemaining() > 0;
+      if (has_split_header_frame) {
+        consider_frame(static_cast<u32>(stream.GetOffsetBits()), 0);
+      }
       break;
     }
 

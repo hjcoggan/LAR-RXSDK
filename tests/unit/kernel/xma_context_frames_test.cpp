@@ -195,6 +195,9 @@ void CheckCrossingHeader(rex::u32 metadata) {
   CHECK(crossing.current_frame_offset == kCrossingAt);
   CHECK(crossing.IsLastFrameInPacket());
 
+  // A loop offset just before this frame must snap to its split header.
+  CHECK(PacketInfo(packets.Packet(0), kCrossingAt - 1).current_frame_offset == kCrossingAt);
+
   // The frame before it is not the last of the packet. Counted without the crossing frame, it
   // would be, and the crossing frame would be skipped.
   const PacketFrame before = PacketInfo(packets.Packet(0), 32);
