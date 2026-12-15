@@ -103,16 +103,20 @@ REX_TEST_CASE_METHOD(Fixture, "shared memory: a request for valid pages returns 
   TestSharedMemory shared(title, settings);
   const rex::u32 length = shared.PageSize() * 2;
 
-  // Pages the GPU wrote are valid without any host memory behind them. The fast path trusts them,
-  // the full path allocates.
+  // A GPU write can mark pages valid before host backing exists. Both request paths must
+  // allocate that backing but must not upload the already-valid contents.
   shared.RangeWrittenByGPU(kBase, length);
   REQUIRE(shared.RequestRange(kBase, length));
-  CHECK(shared.allocations == 0);
+  CHECK(shared.allocations == 1);
   CHECK(shared.page_uploads.empty());
-
-  REQUIRE(settings.shared_memory_request_fast_path.SetText(rex::SettingLayer::kRuntime, "false"));
   REQUIRE(shared.RequestRange(kBase, length));
   CHECK(shared.allocations == 1);
+
+  REQUIRE(settings.shared_memory_request_fast_path.SetText(rex::SettingLayer::kRuntime, "false"));
+  constexpr rex::u32 kOtherBase = kBase + 0x400000;
+  shared.RangeWrittenByGPU(kOtherBase, length);
+  REQUIRE(shared.RequestRange(kOtherBase, length));
+  CHECK(shared.allocations == 2);
   CHECK(shared.page_uploads.empty());
 }
 
