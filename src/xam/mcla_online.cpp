@@ -26,6 +26,31 @@ namespace rex::xam {
 
 using namespace mclaonline;
 
+namespace {
+
+// The title's handler. Its own lock, held across the call, so a removal waits
+// for a call in progress.
+std::mutex g_title_mutex;
+TitleMessageHandler g_title_handler = nullptr;
+void* g_title_context = nullptr;
+
+#if REX_PLATFORM_WIN32
+void DeliverTitleMessage(uint8_t type, const uint8_t* body, size_t len) {
+  std::lock_guard<std::mutex> lock(g_title_mutex);
+  if (g_title_handler) {
+    g_title_handler(g_title_context, type, body, len);
+  }
+}
+#endif
+
+}  // namespace
+
+void SetTitleMessageHandler(TitleMessageHandler handler, void* context) {
+  std::lock_guard<std::mutex> lock(g_title_mutex);
+  g_title_handler = handler;
+  g_title_context = context;
+}
+
 bool SendTitleMessage(uint8_t type, const void* body, size_t len) {
   return OnlineClient::Get().SendTitle(type, body, len);
 }
@@ -515,6 +540,9 @@ void OnlineClient::RecvLoop() {
         break;
       }
       default:
+        if (hdr->type >= kTitleMessageFirst && hdr->type <= kTitleMessageLast) {
+          DeliverTitleMessage(hdr->type, buf + sizeof(MsgHeader), static_cast<size_t>(n) - sizeof(MsgHeader));
+        }
         break;
     }
   }
