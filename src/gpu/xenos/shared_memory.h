@@ -224,12 +224,6 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   bool AllocateHostGPUMemory(u32 start, u32 length);
 
   /**
-   * Reports whether every page of the ranges is valid, reading the page flags without the memory
-   * watch lock. Valid pages are backed by host GPU memory, as they were uploaded or written by the
-   * GPU.
-   */
-  bool AreAllPagesValid(const std::pair<u32, u32>* ranges, size_t count);
-  /**
    * Returns true when every page of the range is valid, without taking the lock. Runs on the GPU
    * thread only.
    *
@@ -262,9 +256,6 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
   std::vector<std::pair<u32, u32>> upload_ranges_;
   /** The same for the parts of hot pages that a request uses, in bytes. */
   std::vector<std::pair<u32, u32>> hot_byte_ranges_;
-  /** The working list of RequestRanges, kept to avoid allocating for every request. */
-  std::vector<std::pair<u32, u32>> request_merged_ranges_;
-
   std::vector<std::pair<u32, u32>> merged_ranges_;
 
   // Members below are guarded by the memory watch lock.

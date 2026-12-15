@@ -486,41 +486,6 @@ void SharedMemory::UnlinkWatchRange(WatchRange* range) {
   watch_range_first_free_ = range;
 }
 
-bool SharedMemory::AreAllPagesValid(const std::pair<u32, u32>* ranges, size_t count) {
-  for (size_t i = 0; i < count; ++i) {
-    const u32 start = ranges[i].first;
-    const u32 length = ranges[i].second;
-    if (!length) {
-      continue;
-    }
-    if (start > kBufferSize || (kBufferSize - start) < length) {
-      // The full path reports the bad range.
-      return false;
-    }
-    const u32 page_first = start >> page_size_log2_;
-    const u32 page_last = (start + length - 1) >> page_size_log2_;
-    const u32 block_first = page_first >> 6;
-    const u32 block_last = page_last >> 6;
-    for (u32 block = block_first; block <= block_last; ++block) {
-      u64 needed = UINT64_MAX;
-      if (block == block_first) {
-        needed &= ~((static_cast<u64>(1) << (page_first & 63)) - 1);
-      }
-      if (block == block_last && (page_last & 63) != 63) {
-        needed &= (static_cast<u64>(1) << ((page_last & 63) + 1)) - 1;
-      }
-      // No lock: a page seen as valid may be one that a concurrent invalidation is about to clear,
-      // which is the same as an invalidation right after a locked check.
-      const u64 valid =
-          std::atomic_ref<u64>(system_page_flags_valid_[block]).load(std::memory_order_relaxed);
-      if ((valid & needed) != needed) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count,
                                   bool watch_after_upload) {
   if (ranges == nullptr || !count) {
