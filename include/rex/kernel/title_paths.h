@@ -35,8 +35,7 @@ class REX_KERNEL_API TitlePaths final : public SettingOwner {
   REX_SETTING(bool, game_writable, false,
               "Let a folder game: take writes in place instead of being read only", kLockedInGame);
   REX_SETTING(std::filesystem::path, update_root, "",
-              "Title update files as a folder, package or disc image, empty for none",
-              kLockedInGame);
+              "Folder, package or disc image mounted as update:, empty for none", kLockedInGame);
   REX_SETTING(std::filesystem::path, metadata_root, "{app.root}/metadata",
               "Achievement icons and other title metadata. When unset or empty, the "
               "runtime searches near title.game_root",

@@ -10,12 +10,6 @@
 
 namespace rex::hid {
 
-std::span<const InterfaceType> InputModule::GetRequiredInterfaces() const {
-  static constexpr InterfaceType kRequired[] = {IDriverContext::kInterface, IAppInfo::kInterface,
-                                                ISettingsRegistry::kInterface, ILogger::kInterface};
-  return kRequired;
-}
-
 InputSystem& InputModule::GetOrCreateSystem() {
   if (!system_ || retired_) {
     system_ = std::make_unique<InputSystem>();
@@ -96,11 +90,6 @@ void InputModule::Shutdown() {
     (*it)->Shutdown();
   }
   drivers_.clear();
-}
-
-IInterface* InputModule::QueryInterface(std::string_view name, u32 version) {
-  return FindModuleInterface<rex::hid::IInputSystem, rex::hid::IInputDeviceList>(
-      GetOrCreateSystem(), name, version);
 }
 
 }  // namespace rex::hid

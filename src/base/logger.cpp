@@ -792,6 +792,11 @@ void Logger::State::EndSession() {
   ApplySettled();
 }
 
+bool Logger::State::HasFile() const {
+  std::lock_guard lock(sinks_mutex);
+  return file != nullptr;
+}
+
 Result<void> Logger::State::OpenFile(const std::filesystem::path& log_root,
                                      std::string_view app_name) {
   StopFlusher();
@@ -916,6 +921,10 @@ void Logger::Emit(const log::Message& message) {
 
 void Logger::ApplySettled() {
   state_->ApplySettled();
+}
+
+bool Logger::IsFileOpen() const {
+  return state_->HasFile();
 }
 
 void Logger::EndSession() {

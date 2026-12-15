@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -65,7 +66,14 @@ class FakeTitleContext final : public IPhysicalMemory,
     std::lock_guard lock(stores_mutex_);
     watched_.push_back(range);
   }
-  ScopeGuard LockWriteWatches() override { return ScopeGuard(); }
+  ScopeGuard LockWriteWatches() override {
+    if (!locking_write_watches_) {
+      return ScopeGuard();
+    }
+    watch_mutex_.lock();
+    write_watch_locks_.fetch_add(1, std::memory_order_relaxed);
+    return ScopeGuard([this] { watch_mutex_.unlock(); });
+  }
   Result<void> RaiseGraphicsInterrupt(u32, u32) override { return {}; }
   Result<ScopeGuard> StartHostThread(std::string_view,
                                      MoveOnlyFunction<void(std::stop_token)> fn) override {
@@ -96,11 +104,18 @@ class FakeTitleContext final : public IPhysicalMemory,
   }
   std::vector<IPhysicalWriteListener*> listeners;
 
+  /** Makes LockWriteWatches take a non-recursive mutex, like the kernel's lock. Off by default. */
+  void SetLockingWriteWatches(bool on) { locking_write_watches_ = on; }
+  u64 GetWriteWatchLockCount() const { return write_watch_locks_.load(std::memory_order_relaxed); }
+
  private:
   kernel::GuestAddressSpace& memory_;
   std::mutex stores_mutex_;
   std::vector<Store> stores_;
   std::vector<PhysicalRange> watched_;
+  bool locking_write_watches_ = false;
+  std::mutex watch_mutex_;
+  std::atomic<u64> write_watch_locks_{0};
 };
 
 }  // namespace rex::test

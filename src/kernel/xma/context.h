@@ -296,7 +296,7 @@ class XMAContext {
   void AppendMp3Payload(const u8* packet);
   bool DrainMp3Frames();
   bool PrepareMp3Decoder();
-  void Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
+  u8 Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);
   void ClearLocked(XMA_CONTEXT_DATA* data);
   /**
