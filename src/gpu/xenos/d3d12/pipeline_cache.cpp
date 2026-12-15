@@ -2667,9 +2667,11 @@ ID3D12PipelineState* PipelineCache::CreateD3D12Pipeline(
       static_cast<f32>(std::max(render_target_cache_.GetDrawResolutionScaleX(),
                                 render_target_cache_.GetDrawResolutionScaleY()));
   state_desc.RasterizerState.DepthClipEnable = description.depth_clip ? TRUE : FALSE;
+#if defined(__ID3D12GraphicsCommandList9_INTERFACE_DEFINED__)
   if (!edram_rov_used && command_processor_.GetD3D12Provider().IsDynamicDepthBiasSupported()) {
     state_desc.Flags |= D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
   }
+#endif
   u32 msaa_sample_count = static_cast<u32>(1) << static_cast<u32>(description.host_msaa_samples);
   if (edram_rov_used) {
     REX_ASSERT(msaa_sample_count == 1 || msaa_sample_count == 4);
