@@ -456,11 +456,13 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
   }
   // RSSetDepthBias (ID3D12GraphicsCommandList9). Older runtimes fail the query.
   dynamic_depth_bias_supported_ = false;
+#if defined(__ID3D12GraphicsCommandList9_INTERFACE_DEFINED__)
   D3D12_FEATURE_DATA_D3D12_OPTIONS16 options16;
   if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &options16,
                                             sizeof(options16)))) {
     dynamic_depth_bias_supported_ = static_cast<bool>(options16.DynamicDepthBiasSupported);
   }
+#endif
   virtual_address_bits_per_resource_ = 0;
   D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT virtual_address_support;
   if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT,

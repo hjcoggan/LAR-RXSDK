@@ -62,9 +62,11 @@ void DeferredCommandList::ExecuteCommands(ID3D12GraphicsCommandList* command_lis
   // Queried at the first per-face stencil reference.
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList8> command_list_8;
   bool command_list_8_queried = false;
+#if defined(__ID3D12GraphicsCommandList9_INTERFACE_DEFINED__)
   // Queried at the first depth bias.
   Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList9> command_list_9;
   bool command_list_9_queried = false;
+#endif
   while (stream_remaining != 0) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
@@ -186,6 +188,7 @@ void DeferredCommandList::ExecuteCommands(ID3D12GraphicsCommandList* command_lis
         }
       } break;
       case Command::kD3DRSSetDepthBias: {
+#if defined(__ID3D12GraphicsCommandList9_INTERFACE_DEFINED__)
         auto args = reinterpret_cast<const FLOAT*>(stream);
         if (!command_list_9_queried) {
           command_list->QueryInterface(IID_PPV_ARGS(&command_list_9));
@@ -194,6 +197,7 @@ void DeferredCommandList::ExecuteCommands(ID3D12GraphicsCommandList* command_lis
         if (command_list_9) {
           command_list_9->RSSetDepthBias(args[0], args[1], args[2]);
         }
+#endif
       } break;
       case Command::kD3DResourceBarrier: {
         static_assert(alignof(D3D12_RESOURCE_BARRIER) <= alignof(uintmax_t));
