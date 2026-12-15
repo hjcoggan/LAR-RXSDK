@@ -113,8 +113,7 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(bool, shared_memory_request_fast_path, true,
               "A shared memory request whose pages are all valid already, which nearly every one "
               "is (most draws request buffers and textures that did not change), returns before "
-              "its ranges are batched, sorted and the memory watch lock is taken: about 2.4% less "
-              "GPU command thread time per draw (D3D12, native, uncapped). Off: every request "
+              "its ranges are batched, sorted and the memory watch lock is taken. Off: every request "
               "takes the full path, to compare",
               kDebugOnly);
   REX_SETTING(u32, shared_memory_hot_page_faults, 0,

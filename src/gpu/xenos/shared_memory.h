@@ -225,7 +225,7 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
 
   /**
    * Returns true when every page of the range is valid, without taking the lock. Runs on the GPU
-   * thread only.
+   * thread only. Valid pages may still need host GPU memory allocated.
    *
    * @param start The first byte of the range, in bounds.
    * @param length The range length in bytes, not zero.

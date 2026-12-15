@@ -99,6 +99,7 @@ void Fault(FakeTitleContext& title, rex::u32 address, rex::u32 length) {
 REX_TEST_CASE_METHOD(Fixture, "shared memory: a request for valid pages returns early",
                      "[gpu][shared_memory]") {
   FakeTitleContext title(rex::test::GetTestMemory());
+  title.SetLockingWriteWatches(true);
   TestXenosSettings settings;
   TestSharedMemory shared(title, settings);
   const rex::u32 length = shared.PageSize() * 2;
@@ -106,16 +107,26 @@ REX_TEST_CASE_METHOD(Fixture, "shared memory: a request for valid pages returns 
   // A GPU write can mark pages valid before host backing exists. Both request paths must
   // allocate that backing but must not upload the already-valid contents.
   shared.RangeWrittenByGPU(kBase, length);
+  const auto fast_locks = title.GetWriteWatchLockCount();
   REQUIRE(shared.RequestRange(kBase, length));
+  CHECK(title.GetWriteWatchLockCount() == fast_locks);
   CHECK(shared.allocations == 1);
   CHECK(shared.page_uploads.empty());
   REQUIRE(shared.RequestRange(kBase, length));
   CHECK(shared.allocations == 1);
+  const std::pair<rex::u32, rex::u32> ranges[] = {{kBase, length}};
+  REQUIRE(shared.RequestRanges(ranges, 1));
+  CHECK(title.GetWriteWatchLockCount() == fast_locks);
 
   REQUIRE(settings.shared_memory_request_fast_path.SetText(rex::SettingLayer::kRuntime, "false"));
   constexpr rex::u32 kOtherBase = kBase + 0x400000;
   shared.RangeWrittenByGPU(kOtherBase, length);
+  const auto slow_locks = title.GetWriteWatchLockCount();
   REQUIRE(shared.RequestRange(kOtherBase, length));
+  CHECK(title.GetWriteWatchLockCount() == slow_locks + 1);
+  const std::pair<rex::u32, rex::u32> other_ranges[] = {{kOtherBase, length}};
+  REQUIRE(shared.RequestRanges(other_ranges, 1));
+  CHECK(title.GetWriteWatchLockCount() == slow_locks + 2);
   CHECK(shared.allocations == 2);
   CHECK(shared.page_uploads.empty());
 }
