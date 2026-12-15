@@ -67,12 +67,12 @@ REX_TEST_CASE_METHOD(Fixture, "the video driver setting is ui.sdl.video_driver w
                      "[ui][sdl3]") {
   auto driver = Create();
   REQUIRE(driver);
+  REQUIRE(
+      REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "ui.video_driver", "dummy").has_value());
   rex::AppDriverContext context(REX_SETTINGS(), REX_LOGGER());
   REQUIRE(driver->Initialize(context).has_value());
   auto found = REX_SETTINGS().Find("ui.sdl.video_driver");
   REQUIRE(found.has_value());
-  REQUIRE(
-      REX_SETTINGS().SetText(rex::SettingLayer::kTitle, "ui.video_driver", "dummy").has_value());
   CHECK((*found)->GetText() == "dummy");
   driver->Shutdown();
 }
