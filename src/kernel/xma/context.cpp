@@ -142,8 +142,8 @@ bool XMAContext::Work() {
     Decode(&data);
     wrote_any |= (Consume(&output_rb, &data) > 0);
 
-    if ((!data.IsAnyInputBufferValid() && current_frame_remaining_subframes_ == 0) ||
-        data.error_status == 4) {
+    if ((!data.IsAnyInputBufferValid() || data.error_status == 4) &&
+        current_frame_remaining_subframes_ == 0) {
       break;
     } else if (data.IsAnyInputBufferValid() && pre_remaining_subframes == 0 &&
                data.input_buffer_read_offset == pre_decode_offset &&
