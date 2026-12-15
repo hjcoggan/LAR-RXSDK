@@ -508,14 +508,14 @@ std::vector<u32> TranslateInterlockFetch(
  * Translates the pixel shader writing color 0, max oC0, r0, r0, for host render targets with RT0
  * multiplied by the source alpha as the modification asks.
  */
-std::vector<u32> TranslateColor0Premultiplied(bool color, bool alpha, bool interlock = false) {
+std::vector<u32> TranslateColor0Premultiplied(bool color, bool alpha) {
   std::array<u32, 6> ucode{};
   ucode[0] = 1 | (1 << 12);
   ucode[1] = kExecEnd << 12;
   ucode[3] = (1 << 15) | (0b1111 << 16);
   ucode[5] = (kMax << 24) | (u32{0b111} << 29);
   rex::gpu::SPIRVShaderTranslator::Features features(true);
-  rex::gpu::SPIRVShaderTranslator translator(features, !interlock, !interlock, interlock);
+  rex::gpu::SPIRVShaderTranslator translator(features, true, true, false);
   rex::gpu::SPIRVShader shader(rex::xenos::ShaderType::kPixel, 1, ucode.data(), ucode.size(),
                                std::endian::native);
   rex::string::StringBuffer disassembly;
@@ -1042,10 +1042,7 @@ REX_TEST_CASE("RT0 output is multiplied by the source alpha for a MIN or MAX sou
   CHECK(CountOpcode(TranslateColor0Premultiplied(true, false), spv::OpFMul) == plain + 3);
   CHECK(CountOpcode(TranslateColor0Premultiplied(false, true), spv::OpFMul) == plain + 1);
   CHECK(CountOpcode(TranslateColor0Premultiplied(true, true), spv::OpFMul) == plain + 4);
-  const u32 interlock = CountOpcode(TranslateColor0Premultiplied(false, false, true), spv::OpFMul);
-  CHECK(CountOpcode(TranslateColor0Premultiplied(true, false, true), spv::OpFMul) == interlock);
-  CHECK(CountOpcode(TranslateColor0Premultiplied(false, true, true), spv::OpFMul) == interlock);
-  CHECK(CountOpcode(TranslateColor0Premultiplied(true, true, true), spv::OpFMul) == interlock);
+  // Interlock shaders reuse these bits for their own specialization, tested below.
 }
 
 REX_TEST_CASE("Only host render target modifications ask for sample rate shading", "[gpu]") {
