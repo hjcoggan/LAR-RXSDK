@@ -3120,18 +3120,8 @@ void VulkanPipelineCache::CreationThread(size_t thread_index) {
 
     bool created = CreatePipeline(creation_arguments);
     if (!created) {
-      bool has_placeholder =
-          creation_arguments.pipeline->second.is_placeholder.load(std::memory_order_acquire);
-      VkPipeline pipeline =
-          creation_arguments.pipeline->second.pipeline.load(std::memory_order_acquire);
-      if (has_placeholder && pipeline != VK_NULL_HANDLE) {
-        creation_arguments.pipeline->second.is_placeholder.store(false, std::memory_order_release);
-      } else {
-        creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE,
-                                                           std::memory_order_release);
-        creation_arguments.pipeline->second.async_creation_failed.store(true,
-                                                                        std::memory_order_release);
-      }
+      creation_arguments.pipeline->second.pipeline.store(VK_NULL_HANDLE, std::memory_order_release);
+      creation_arguments.pipeline->second.async_creation_failed.store(true, std::memory_order_release);
     }
 
     {
