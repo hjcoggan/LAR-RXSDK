@@ -146,6 +146,9 @@ class OnlineClient {
   // broadcast to all peers. Delivered to the peer's socket on the same port.
   void SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* data, uint16_t len);
 
+  // rex::xam::SendTitleMessage (rex/xam/title_channel.h).
+  bool SendTitle(uint8_t type, const void* body, size_t len);
+
  private:
   OnlineClient() = default;
   ~OnlineClient();

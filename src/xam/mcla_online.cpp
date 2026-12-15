@@ -4,6 +4,7 @@
 #include "xam/mcla_online_protocol.h"
 
 #include <rex/platform.h>  // REX_PLATFORM_WIN32
+#include <rex/xam/title_channel.h>
 
 #include "xam/categories.h"
 #include "xam/socket_object.h"
@@ -24,6 +25,10 @@
 namespace rex::xam {
 
 using namespace mclaonline;
+
+bool SendTitleMessage(uint8_t type, const void* body, size_t len) {
+  return OnlineClient::Get().SendTitle(type, body, len);
+}
 
 OnlineSettings& GetOnlineSettings() {
   static OnlineSettings settings;
@@ -175,6 +180,29 @@ void OnlineClient::Shutdown() {
   if (heartbeat_thread_.joinable()) {
     heartbeat_thread_.join();
   }
+#endif
+}
+
+bool OnlineClient::SendTitle(uint8_t type, const void* body, size_t len) {
+  if (type < kTitleMessageFirst || type > kTitleMessageLast || len > kTitleMessageMaxBody ||
+      (len && !body)) {
+    return false;
+  }
+#if REX_PLATFORM_WIN32
+  uint8_t packet[sizeof(MsgHeader) + kTitleMessageMaxBody];
+  MsgHeader header{};
+  FillHeader(header, static_cast<MsgType>(type));
+  std::memcpy(packet, &header, sizeof(header));
+  if (len) {
+    std::memcpy(packet + sizeof(header), body, len);
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!server_online_ || control_sock_ == ~uintptr_t(0)) {
+    return false;
+  }
+  return SendRaw(packet, static_cast<int>(sizeof(header) + len));
+#else
+  return false;
 #endif
 }
 
