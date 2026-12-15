@@ -29,10 +29,11 @@ using namespace mclaonline;
 namespace {
 
 // The title's handler. Its own lock, held across the call, so a removal waits
-// for a call in progress.
+// for a call in progress. Only the Windows relay delivers messages, so on other
+// platforms the handler is stored and never read.
 std::mutex g_title_mutex;
-TitleMessageHandler g_title_handler = nullptr;
-void* g_title_context = nullptr;
+[[maybe_unused]] TitleMessageHandler g_title_handler = nullptr;
+[[maybe_unused]] void* g_title_context = nullptr;
 
 #if REX_PLATFORM_WIN32
 void DeliverTitleMessage(uint8_t type, const uint8_t* body, size_t len) {
