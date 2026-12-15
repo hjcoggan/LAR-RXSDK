@@ -43,6 +43,8 @@ using rex::test::FakeDriverContext;
 using rex::test::FakeTitleContext;
 using rex::test::TestSharedMemory;
 
+struct TestXenosSettings final : rex::gpu::XenosSettings {};
+
 struct Fixture {
   Fixture() { rex::test::ReleaseTestMemory(); }
   ~Fixture() { rex::test::ReleaseTestMemory(); }

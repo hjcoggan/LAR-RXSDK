@@ -574,6 +574,8 @@ REX_TEST_CASE("A title that starts itself again makes the app start its process 
   CHECK(rex::test::g_entry.entered == 1);
 }
 
+namespace {
+
 class CountingExitApp final : public FooApp {
  public:
   explicit CountingExitApp(const rex::ppc::PPCImage& image) : FooApp(false, image) {}

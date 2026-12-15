@@ -59,8 +59,10 @@ inline void SetTextureFetch(rex::xenos::RegisterFile& registers, rex::u32 index,
       &fetch, sizeof(fetch));
 }
 
+struct DefaultXenosSettingsOwner final : rex::gpu::XenosSettings {};
+
 inline const rex::gpu::XenosSettings& DefaultXenosSettings() {
-  static const rex::gpu::XenosSettings settings;
+  static const DefaultXenosSettingsOwner settings;
   return settings;
 }
 
