@@ -421,12 +421,16 @@ u32 RenderTargetCache::TrimUnusedRenderTargets(u64* freed_bytes_out) {
     if (owners.find(it->first) == owners.end() &&
         render_target->GetLastUsedMs() + trim_min_idle_ms_ <= trim_now_ms_) {
       freed_bytes += render_target->GetHostMemoryBytes();
+      render_targets_host_memory_usage_ -= render_target->GetHostMemoryUsage();
       ++freed_count;
       it = render_targets_.erase(it);
     } else {
       ++it;
     }
   }
+  REX_PERF_SET("render_targets_live", static_cast<i64>(render_targets_.size()));
+  REX_PERF_SET("render_target_memory_bytes",
+               static_cast<i64>(render_targets_host_memory_usage_));
   if (freed_count) {
     // Nothing of the common code may keep a pointer to one that's gone.
     std::memset(last_update_used_render_targets_, 0, sizeof(last_update_used_render_targets_));

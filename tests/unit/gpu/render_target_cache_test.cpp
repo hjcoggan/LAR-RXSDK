@@ -195,6 +195,23 @@ REX_TEST_CASE("The render target memory follows creation and ClearCache", "[gpu]
   CHECK(cache.GetRenderTargetsHostMemoryUsage() == kRenderTargetBytes);
 }
 
+REX_TEST_CASE("Trimming unowned render targets updates memory accounting", "[gpu][render_target]") {
+  CacheFixture fixture;
+  auto& cache = fixture.cache;
+  REQUIRE(REX_SETTINGS().SetText(rex::SettingLayer::kTitle,
+                                 "gpu.xenos.render_target_trim_seconds", "1"));
+  REQUIRE(fixture.DrawColor(0, ColorRenderTargetFormat::k_8_8_8_8, 720));
+  fixture.DrawCovering();
+  REQUIRE(cache.live == 2);
+  REQUIRE(cache.GetRenderTargetsHostMemoryUsage() == 2 * kRenderTargetBytes);
+
+  // Prime the trim clock; the fixture's targets were created before it was started.
+  cache.IsTrimDue();
+  CHECK(cache.TrimUnusedRenderTargets() == 1);
+  CHECK(cache.live == 1);
+  CHECK(cache.GetRenderTargetsHostMemoryUsage() == kRenderTargetBytes);
+}
+
 REX_TEST_CASE("A surface moved to a new EDRAM base each frame reuses an idle render target",
               "[gpu][render_target]") {
   CacheFixture fixture;
