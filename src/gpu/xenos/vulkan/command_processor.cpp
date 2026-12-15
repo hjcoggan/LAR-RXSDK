@@ -3427,7 +3427,7 @@ VkDescriptorSet VulkanCommandProcessor::AllocateSingleTransientDescriptor(
         transient_descriptor_layout == SingleTransientDescriptorLayout::kStorageBufferPairCompute
             ? 2
             : 1;
-    descriptor_set = transient_descriptor_allocator_storage_buffer_.Allocate(
+    descriptor_set = transient_descriptor_allocator.Allocate(
         GetSingleTransientDescriptorLayout(transient_descriptor_layout), &descriptor_count, 1);
     if (descriptor_set == VK_NULL_HANDLE) {
       return VK_NULL_HANDLE;

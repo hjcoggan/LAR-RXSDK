@@ -47,6 +47,7 @@ void DeferredCommandList::ExtendHoistPoint(size_t hoist_point) {
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
                                   ID3D12GraphicsCommandList1* command_list_1) {
+#if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
   ExecuteCommands(command_list, command_list_1, command_stream_.Data(), command_stream_.Size(),

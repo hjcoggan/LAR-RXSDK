@@ -37,6 +37,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/platform/perf.h>
 #endif
