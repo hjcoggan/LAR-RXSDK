@@ -11,9 +11,12 @@
 
 #include "rex_test.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <format>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -21,14 +24,28 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/object/kernel_thread.h>
+#include <rex/logging/logger.h>
 
 #include "kernel_fixture.h"
+#include "kernel/thread_registry.h"
 #include "kernel/title_state.h"
 #include <rex/kernel/object/notification_broadcaster.h>
 #include <rex/kernel/object/object_table.h>
 
 using rex::test::Caller;
 using rex::test::KernelFixture;
+
+namespace rex::kernel {
+class ThreadRegistryTestAccess {
+ public:
+  static void HoldRegistry(ThreadRegistry& registry, std::binary_semaphore& acquired,
+                           std::binary_semaphore& release) {
+    std::unique_lock lock(registry.mutex_);
+    acquired.release();
+    release.acquire();
+  }
+};
+}  // namespace rex::kernel
 
 namespace {
 
@@ -119,6 +136,9 @@ REX_TEST_CASE("terminate notifications run by priority with their registration",
   Reset();
   std::vector<u32> expected;
   KernelFixture fixture;
+  rex::log::LogCaptureSink sink;
+  auto sink_guard = REX_LOGGER().AddSink(sink);
+  const u64 mark = sink.GetLatestSequence();
   fixture.RunOnGuestThread([&expected](Caller& c) {
     const u32 routine =
         StateOf(c.GetRuntime()).GetFunctionDispatcher()->AllocateThunk(&TerminateRoutine, 0);
@@ -131,6 +151,13 @@ REX_TEST_CASE("terminate notifications run by priority with their registration",
     expected = {high, middle_first, middle_second, low};
   });
   StateOf(fixture.GetRuntime()).TerminateTitle();
+  sink_guard.Reset();
+  std::vector<rex::log::CapturedMessage> messages;
+  sink.CopySince(mark, messages);
+  CHECK(std::ranges::none_of(messages, [](const auto& message) {
+    return message.text.find("Title terminate guest thread") != std::string::npos ||
+           message.text.find("Title terminate dispatch thread") != std::string::npos;
+  }));
   std::lock_guard lock(g_mutex);
   CHECK(g_registrations == expected);
 }
@@ -227,6 +254,100 @@ REX_TEST_CASE("a terminate notification that never returns ends exit after the t
               "[kernel][notify]") {
   Reset();
   KernelFixture fixture;
+  rex::log::LogCaptureSink sink;
+  auto sink_guard = REX_LOGGER().AddSink(sink);
+  const u64 mark = sink.GetLatestSequence();
+  u32 registered_routine = 0;
+  g_runtime = &fixture.GetRuntime();
+  fixture.RunOnGuestThread([&](Caller& c) {
+    const u32 event_ptr = c.Alloc(4);
+    CHECKED_ELSE(c.Kernel("NtCreateEvent", {event_ptr, 0, 0, 0}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    g_exit_event = c.Load32(event_ptr);
+    const u32 routine =
+        StateOf(c.GetRuntime()).GetFunctionDispatcher()->AllocateThunk(&StuckTerminateRoutine, 0);
+    registered_routine = routine;
+    Registration(c, routine, 1);
+    c.Spawn([](Caller& t) {
+      rex::kernel::KernelThread::GetCallingThread()->SetName("overrun guest");
+      g_spawned_id = rex::kernel::KernelThread::GetCallingThread()->GetThreadID();
+      t.Kernel("NtWaitForSingleObjectEx", {g_exit_event.load(), 1, 0, 0});
+    });
+    for (int i = 0; i < 200 && !g_spawned_id.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  REQUIRE(g_spawned_id.load() != 0);
+  const auto spawned_thread = fixture.GetRuntime().GetThreadRegistry().Find(g_spawned_id.load());
+  REQUIRE(spawned_thread);
+  const std::string spawned_name = spawned_thread->GetName();
+  const u32 spawned_entry = spawned_thread->GetCreationParams()->start_address;
+  const auto start = std::chrono::steady_clock::now();
+  StateOf(fixture.GetRuntime()).TerminateTitle();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - start)
+                           .count();
+  g_exit_event = 0;
+  CHECK(elapsed >= 1900);
+  REQUIRE(g_spawned_id.load() != 0);
+  sink_guard.Reset();
+  std::vector<rex::log::CapturedMessage> messages;
+  sink.CopySince(mark, messages);
+  const auto has = [&](const std::string& text) {
+    return std::ranges::any_of(messages, [&](const auto& message) {
+      return message.text.find(text) != std::string::npos;
+    });
+  };
+  CHECK(has(std::format("Title terminate notification {:08X} still running", registered_routine)));
+  const auto check_thread = [&](const std::string& prefix) {
+    const auto row = std::ranges::find_if(messages, [&](const auto& message) {
+      return message.text.find(prefix) != std::string::npos;
+    });
+    REQUIRE(row != messages.end());
+    for (const auto* field : {"name=", "entry=", "host_running=", "suspend_count=",
+                              "guest_terminated=", "thread_state=", "nearest_known_lr=",
+                              "nearest_known_indirect_target=", "wait target not recorded"}) {
+      CHECK(row->text.find(field) != std::string::npos);
+    }
+    CHECK(row->text.find(std::format("name='{}'", spawned_name)) != std::string::npos);
+    CHECK(row->text.find(std::format("entry={:08X}", spawned_entry)) != std::string::npos);
+    CHECK(row->text.find("host_running=true") != std::string::npos);
+    CHECK(row->text.find("suspend_count=0") != std::string::npos);
+    CHECK(row->text.find("guest_terminated=0 (0 until exit; 1 on exit)") != std::string::npos);
+    CHECK(row->text.find("thread_state=0 (only 0 at creation and 4 at exit)") != std::string::npos);
+    CHECK(row->text.find("name='unavailable") == std::string::npos);
+    CHECK(row->text.find("suspend_count=unavailable") == std::string::npos);
+    CHECK(row->text.find("guest_terminated=unavailable") == std::string::npos);
+    CHECK(row->text.find("thread_state=unavailable") == std::string::npos);
+    CHECK(row->text.find("nearest_known_lr=unavailable") == std::string::npos);
+    CHECK(row->text.find("nearest_known_indirect_target=unavailable") == std::string::npos);
+  };
+  check_thread(std::format("Title terminate guest thread id={:08X}", g_spawned_id.load()));
+  std::vector<const rex::log::CapturedMessage*> dispatch_rows;
+  for (const auto& message : messages) {
+    if (message.text.find("Title terminate dispatch thread id=") != std::string::npos) {
+      dispatch_rows.push_back(&message);
+    }
+  }
+  REQUIRE(dispatch_rows.size() == 1);
+  CHECK(dispatch_rows.front()->text.find("name='Kernel Dispatch (") != std::string::npos);
+  CHECK(dispatch_rows.front()->text.find("name='unavailable") == std::string::npos);
+  CHECK(dispatch_rows.front()->text.find("suspend_count=unavailable") == std::string::npos);
+  CHECK(dispatch_rows.front()->text.find("guest_terminated=unavailable") == std::string::npos);
+  CHECK(dispatch_rows.front()->text.find("thread_state=unavailable") == std::string::npos);
+  CHECK(dispatch_rows.front()->text.find("nearest_known_lr=unavailable") == std::string::npos);
+  CHECK(dispatch_rows.front()->text.find("nearest_known_indirect_target=unavailable") ==
+        std::string::npos);
+}
+
+REX_TEST_CASE("a terminate overrun reports when the registry lock is held", "[kernel][notify]") {
+  Reset();
+  KernelFixture fixture;
+  rex::log::LogCaptureSink sink;
+  auto sink_guard = REX_LOGGER().AddSink(sink);
+  const u64 mark = sink.GetLatestSequence();
   g_runtime = &fixture.GetRuntime();
   fixture.RunOnGuestThread([](Caller& c) {
     const u32 event_ptr = c.Alloc(4);
@@ -238,14 +359,67 @@ REX_TEST_CASE("a terminate notification that never returns ends exit after the t
     const u32 routine =
         StateOf(c.GetRuntime()).GetFunctionDispatcher()->AllocateThunk(&StuckTerminateRoutine, 0);
     Registration(c, routine, 1);
+    c.Spawn([](Caller& t) {
+      rex::kernel::KernelThread::GetCallingThread()->SetName("overrun guest");
+      g_spawned_id = rex::kernel::KernelThread::GetCallingThread()->GetThreadID();
+      t.Kernel("NtWaitForSingleObjectEx", {g_exit_event.load(), 1, 0, 0});
+    });
+    for (int i = 0; i < 200 && !g_spawned_id.load(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
   });
-  const auto start = std::chrono::steady_clock::now();
+  auto* registry =
+      dynamic_cast<rex::kernel::ThreadRegistry*>(&fixture.GetRuntime().GetThreadRegistry());
+  REQUIRE(registry != nullptr);
+  std::binary_semaphore acquired(0), release(0);
+  std::thread holder(
+      [&] { rex::kernel::ThreadRegistryTestAccess::HoldRegistry(*registry, acquired, release); });
+  acquired.acquire();
+  std::atomic<bool> lock_released{false};
+  std::atomic<bool> fallback_seen{false};
+  const auto release_once = [&] {
+    if (!lock_released.exchange(true)) {
+      release.release();
+    }
+  };
+  std::thread watcher([&] {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::vector<rex::log::CapturedMessage> current;
+      sink.CopySince(mark, current);
+      if (std::ranges::any_of(current, [](const auto& message) {
+            return message.text.find(
+                       "Title terminate dispatch details unavailable (registry busy)") !=
+                   std::string::npos;
+          })) {
+        fallback_seen = true;
+        release_once();
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    release_once();
+  });
   StateOf(fixture.GetRuntime()).TerminateTitle();
-  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - start)
-                           .count();
+  release_once();
+  watcher.join();
+  holder.join();
   g_exit_event = 0;
-  CHECK(elapsed >= 1900);
+  sink_guard.Reset();
+  std::vector<rex::log::CapturedMessage> messages;
+  sink.CopySince(mark, messages);
+  CHECK(fallback_seen.load());
+  CHECK(std::ranges::any_of(messages, [](const auto& message) {
+    return message.text.find("Title terminate dispatch details unavailable (registry busy)") !=
+           std::string::npos;
+  }));
+  std::vector<const rex::log::CapturedMessage*> dispatch_rows;
+  for (const auto& message : messages) {
+    if (message.text.find("Title terminate dispatch thread id=") != std::string::npos) {
+      dispatch_rows.push_back(&message);
+    }
+  }
+  CHECK(dispatch_rows.empty());
 }
 
 REX_TEST_CASE("title termination during an exit notify routine lets the thread exit",
@@ -273,6 +447,9 @@ REX_TEST_CASE("title termination during an exit notify routine lets the thread e
     }
   });
   REQUIRE(g_in_exit_routine);
+  rex::log::LogCaptureSink sink;
+  auto sink_guard = REX_LOGGER().AddSink(sink);
+  const u64 mark = sink.GetLatestSequence();
   const auto start = std::chrono::steady_clock::now();
   StateOf(fixture.GetRuntime()).TerminateTitle();
   const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -280,6 +457,13 @@ REX_TEST_CASE("title termination during an exit notify routine lets the thread e
                            .count();
   g_exit_event = 0;
   CHECK(elapsed < 1500);
+  sink_guard.Reset();
+  std::vector<rex::log::CapturedMessage> messages;
+  sink.CopySince(mark, messages);
+  CHECK(std::ranges::none_of(messages, [](const auto& message) {
+    return message.text.find("Title terminate guest thread id=") != std::string::npos ||
+           message.text.find("Title terminate dispatch thread id=") != std::string::npos;
+  }));
 }
 
 REX_TEST_CASE("notifications: listener receives a matching broadcast", "[kernel][notify]") {

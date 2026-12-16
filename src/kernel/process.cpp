@@ -301,6 +301,16 @@ bool kernel::TitleState::RunTitleTerminateNotifications(std::chrono::millisecond
   if (!progress->done.try_acquire_for(timeout)) {
     REXSYS_WARN("Title terminate notification {:08X} still running after {} ms",
                 progress->routine.load(), timeout.count());
+    const X_HANDLE dispatch_handle = dispatcher_->GetTerminateDiagnosticHandle();
+    if (!thread_registry_) {
+      REXSYS_WARN(
+          "Title terminate dispatch details unavailable (registry missing); "
+          "wait target not recorded");
+    } else if (!thread_registry_->TryLogTerminateOverrun(dispatch_handle)) {
+      REXSYS_WARN(
+          "Title terminate dispatch details unavailable (registry busy); "
+          "wait target not recorded");
+    }
     dispatcher_->RequestStop();
     return true;
   }

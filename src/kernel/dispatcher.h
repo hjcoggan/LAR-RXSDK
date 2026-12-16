@@ -85,6 +85,11 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   /** Reports whether the dispatch thread runs. */
   bool IsRunning() const;
 
+  /** Returns the atomically published handle for timeout diagnostics. */
+  X_HANDLE GetTerminateDiagnosticHandle() const {
+    return terminate_diagnostic_handle_.load(std::memory_order_acquire);
+  }
+
   /**
    * @return A pin on the thread, empty when it is not running.
    */
@@ -143,6 +148,7 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   std::list<rex::MoveOnlyFunction<void()>> dispatch_queue_;
   std::atomic<bool> dispatch_thread_running_{false};
   X_HANDLE dispatch_thread_ = 0;
+  std::atomic<X_HANDLE> terminate_diagnostic_handle_{0};
   rex::platform::RankedMutex expiry_mutex_{rex::platform::LockRank::kLeaf};
   std::vector<std::weak_ptr<rex::platform::TimerQueueWaitItem>> timer_expiries_;
   bool expiries_stopped_ = true;

@@ -49,6 +49,19 @@
 #include "kernel/settings_access.h"
 #include "kernel/title_state.h"
 
+#if REX_PLATFORM_WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
+
 namespace rex::kernel {
 
 namespace {
@@ -57,6 +70,28 @@ thread_local std::unique_ptr<rex::platform::Thread> t_exiting_thread;
 
 // The console stops counting suspensions at 127 and leaves the count there.
 constexpr u8 kMaxSuspendCount = 0x7F;
+
+// Read a live thread's changing guest state through the OS. A direct C++ read would race the
+// running guest. Values are a best-effort snapshot and may change between individual reads.
+bool ReadLiveValue(const void* source, void* destination, size_t size) {
+#if REX_PLATFORM_WIN32
+  SIZE_T copied = 0;
+  return ReadProcessMemory(GetCurrentProcess(), source, destination, size, &copied) &&
+         copied == size;
+#elif defined(__APPLE__)
+  mach_vm_size_t copied = 0;
+  return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(source), size,
+                                reinterpret_cast<mach_vm_address_t>(destination),
+                                &copied) == KERN_SUCCESS &&
+         copied == size;
+#elif defined(__linux__)
+  iovec local{destination, size};
+  iovec remote{const_cast<void*>(source), size};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+#else
+  return false;
+#endif
+}
 
 /** Frees a KAPC from the kernel pool, or from the system heap for an APC that EnqueueAPC made. */
 void FreeAPC(GuestAddressSpace* memory, u32 address) {
@@ -71,6 +106,51 @@ struct KernelThread::SuspendWait {
   std::mutex mutex;
   std::condition_variable cv;
 };
+
+std::string ThreadRegistry::DescribeTerminateOverrun(KernelThread& thread, bool dispatch) {
+  std::string name = "unavailable (name lock held)";
+  {
+    std::unique_lock lock(thread.thread_lock_, std::try_to_lock);
+    if (lock.owns_lock()) {
+      name = thread.thread_name_;
+    }
+  }
+  std::string suspend = "unavailable (suspend lock held)";
+  {
+    std::unique_lock lock(thread.suspend_wait_->mutex, std::try_to_lock);
+    if (lock.owns_lock()) {
+      suspend = std::to_string(thread.GetGuestObject<X_KTHREAD>()->suspend_count);
+    }
+  }
+  auto* guest = thread.GetGuestObject<X_KTHREAD>();
+  u8 terminated = 0, state = 0;
+  const bool have_terminated = ReadLiveValue(&guest->terminated, &terminated, sizeof(terminated));
+  const bool have_state = ReadLiveValue(&guest->thread_state, &state, sizeof(state));
+  std::string lr = "unavailable", target = "unavailable";
+  {
+    std::unique_lock lock(thread.stop_mutex_, std::try_to_lock);
+    if (lock.owns_lock() && thread.thread_state_) {
+      auto* context = thread.thread_state_->GetContext();
+      u64 lr_value = 0;
+      u32 target_value = 0;
+      if (ReadLiveValue(&context->lr, &lr_value, sizeof(lr_value))) {
+        lr = std::format("{:08X}", lr_value);
+      }
+      if (ReadLiveValue(&context->last_indirect_target, &target_value, sizeof(target_value))) {
+        target = std::format("{:08X}", target_value);
+      }
+    }
+  }
+  return std::format(
+      "Title terminate {} thread id={:08X} name='{}' entry={:08X} host_running={} "
+      "suspend_count={} guest_terminated={} (0 until exit; 1 on exit) "
+      "thread_state={} (only 0 at creation and 4 at exit) nearest_known_lr={} "
+      "nearest_known_indirect_target={}; wait target not recorded",
+      dispatch ? "dispatch" : "guest", thread.thread_id_, name,
+      thread.creation_params_.start_address, thread.IsRunning(), suspend,
+      have_terminated ? std::to_string(terminated) : "unavailable",
+      have_state ? std::to_string(state) : "unavailable", lr, target);
+}
 
 KernelThread::KernelThread(TitleRuntime& runtime, u32 stack_size, u32 xapi_thread_startup,
                            u32 start_address, u32 start_context, u32 creation_flags,

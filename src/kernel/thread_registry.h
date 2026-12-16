@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -143,6 +144,8 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   ThreadPin Find(u32 thread_id) override;
   ThreadPin FindByHandle(X_HANDLE handle) override;
   std::vector<ThreadPin> All() override;
+  /** Logs the dispatch thread and guest snapshot without waiting for the registry. */
+  bool TryLogTerminateOverrun(X_HANDLE dispatch_thread_handle);
   std::optional<u32> AllocateTLS(PPCContext* context) override;
   void FreeTLS(PPCContext* context, u32 slot) override;
   std::optional<GuestFiber> FindFiber(u32 address) override;
@@ -181,7 +184,10 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   std::vector<u32> GetThreadNotifications();
 
  private:
+  friend class ThreadRegistryTestAccess;
+
   static void Dispose(std::unique_ptr<KernelThread> thread);
+  std::string DescribeTerminateOverrun(KernelThread& thread, bool dispatch);
 
   TitleRuntime& runtime_;
   ObjectTable& table_;

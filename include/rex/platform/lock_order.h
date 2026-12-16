@@ -125,6 +125,14 @@ class RankedSharedMutex : public rex::NonCopyable {
     mutex_.lock_shared();
   }
 
+  bool try_lock_shared() {
+    if (!mutex_.try_lock_shared()) {
+      return false;
+    }
+    detail::PushRankChecked(rank_);
+    return true;
+  }
+
   void unlock_shared() {
     detail::PopRankChecked(rank_);
     mutex_.unlock_shared();

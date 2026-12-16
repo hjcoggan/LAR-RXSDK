@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <semaphore>
 #include <shared_mutex>
 #include <thread>
 
@@ -173,6 +174,46 @@ REX_TEST_CASE("lock order compares the numbers of ranks a module defines", "[ker
     std::lock_guard low_lock(low);
     CHECK(g_violations == 1);
   }
+  rex::platform::SetLockOrderHandler(previous);
+}
+
+REX_TEST_CASE("shared try lock tracks only successful acquisitions", "[kernel][lock_order]") {
+#ifndef REXGLUE_LOCK_RANK_CHECKS
+  SKIP("lock order is checked in debug builds only");
+#endif
+  g_violations = 0;
+  auto previous = rex::platform::SetLockOrderHandler(&CountViolation);
+  RankedSharedMutex shared(LockRank{20});
+  RankedMutex lower(LockRank{10});
+
+  REQUIRE(shared.try_lock_shared());
+  {
+    std::lock_guard lower_lock(lower);
+    CHECK(g_violations == 1);
+  }
+  shared.unlock_shared();
+  {
+    std::lock_guard lower_lock(lower);
+    CHECK(g_violations == 1);
+  }
+
+  std::binary_semaphore acquired(0), release(0);
+  std::thread owner([&] {
+    shared.lock();
+    acquired.release();
+    release.acquire();
+    shared.unlock();
+  });
+  acquired.acquire();
+  RankedMutex middle(LockRank{15});
+  {
+    std::lock_guard lower_lock(lower);
+    CHECK_FALSE(shared.try_lock_shared());
+    std::lock_guard middle_lock(middle);
+    CHECK(g_violations == 1);
+  }
+  release.release();
+  owner.join();
   rex::platform::SetLockOrderHandler(previous);
 }
 

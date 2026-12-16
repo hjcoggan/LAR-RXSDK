@@ -352,9 +352,11 @@ void Dispatcher::Start() {
   if (!launched) {
     dispatch_thread_running_ = false;
     dispatch_thread_ = 0;
+    terminate_diagnostic_handle_.store(0, std::memory_order_release);
     REXSYS_FATAL("Failed to create kernel dispatch thread (status {:#x})", ToXStatus(launched));
   }
   dispatch_thread_ = *launched;
+  terminate_diagnostic_handle_.store(dispatch_thread_, std::memory_order_release);
 }
 
 void Dispatcher::RequestStop() {
@@ -391,6 +393,7 @@ void Dispatcher::Stop(std::chrono::milliseconds interval) {
         REXSYS_WARN("Kernel Dispatch thread still running after {} ms", interval.count());
       });
     }
+    terminate_diagnostic_handle_.store(0, std::memory_order_release);
     CloseOwned(runtime_.GetObjectTable(), dispatch_thread_);
     dispatch_thread_ = 0;
     std::lock_guard lock(dispatch_mutex_);

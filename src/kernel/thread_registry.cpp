@@ -5,6 +5,7 @@
 #include <cstring>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <thread>
 
 #include <format>
@@ -166,6 +167,37 @@ std::vector<ThreadPin> ThreadRegistry::All() {
     results.emplace_back(thread.get());
   }
   return results;
+}
+
+bool ThreadRegistry::TryLogTerminateOverrun(X_HANDLE dispatch_thread_handle) {
+  std::vector<std::string> descriptions;
+  std::string dispatch_description;
+  std::shared_lock lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  bool dispatch_found = false;
+  for (auto& entry : threads_) {
+    auto& thread = entry.second;
+    if (dispatch_thread_handle && thread->GetHandle() == dispatch_thread_handle) {
+      dispatch_description = DescribeTerminateOverrun(*thread, true);
+      dispatch_found = true;
+    } else if (thread->IsGuestThread()) {
+      descriptions.push_back(DescribeTerminateOverrun(*thread, false));
+    }
+  }
+  lock.unlock();
+  for (const auto& description : descriptions) {
+    REXSYS_WARN("{}", description);
+  }
+  if (dispatch_found) {
+    REXSYS_WARN("{}", dispatch_description);
+  } else {
+    const char* reason = dispatch_thread_handle ? "not present in registry" : "handle unavailable";
+    REXSYS_WARN("Title terminate dispatch details unavailable ({}); wait target not recorded",
+                reason);
+  }
+  return true;
 }
 
 void ThreadRegistry::MarkExited(KernelThread& thread) {
