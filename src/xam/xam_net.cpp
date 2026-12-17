@@ -1282,7 +1282,7 @@ u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<
     auto& client = OnlineClient::Get();
     PushGamertag(client);
     socket->online_registered = true;
-    client.OnBind(&*socket, port);
+    client.OnBind(&*socket, port, requested_host_port != 0);
     return 0;
   }
 

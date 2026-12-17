@@ -334,15 +334,18 @@ void OnlineClient::Reprobe() {
   SendRegister(hosting_);
 }
 
-void OnlineClient::OnBind(SocketObject* match_socket, uint16_t port) {
+void OnlineClient::OnBind(SocketObject* match_socket, uint16_t port, bool explicit_port) {
   EnsureStarted();
   std::lock_guard<std::mutex> lock(mutex_);
   sockets_by_port_[port] = match_socket;
   if (port != 1000 && port != 1001) {
     fallback_socket_ = match_socket;
   }
-  if (port != 1001) {
-    game_port_ = port;  // last bound; advertised as the host port
+  // Advertised as the host port: the last port the title asked for. Sockets it opens on a port of the
+  // system's choosing (it does so when a session starts) must not replace it: the title keeps its
+  // own address from the first bind, and a host answers a joiner only when both agree on it.
+  if (port != 1001 && explicit_port) {
+    game_port_ = port;
   }
   SendRegister(hosting_);
   REXXAM_INFO("[mcla-online] peer registered (port {})", port);

@@ -78,12 +78,15 @@ class OnlineClient {
   // unsigned subtraction only.
   static uint32_t NowMs();
 
+  // Starts the client, or connects it again when the server settings changed
+  // while no title socket is registered.
   void EnsureStarted();
   void Shutdown();
 
   // From bind(): register this instance as a peer (assigns a virtual ip) and
   // remember the match socket so relayed packets can be queued onto it.
-  void OnBind(SocketObject* match_socket, uint16_t port);
+  // explicit_port: the title asked for this port, not an ephemeral one (port 0).
+  void OnBind(SocketObject* match_socket, uint16_t port, bool explicit_port);
   void OnCloseSocket(SocketObject* socket);
 
   // The title's sockets are being shut down: forget every match socket so the
