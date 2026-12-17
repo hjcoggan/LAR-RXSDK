@@ -41,6 +41,7 @@
 #include <rex/kernel/object/notification_broadcaster.h>
 #include "xam/xam_module.h"
 #include "xam/xam_state.h"
+#include "xam/xam_friends.h"
 #include "xam/xam_bodies.h"
 
 namespace rex {
@@ -393,6 +394,30 @@ u32 XamShowFriendsUI_entry(u32 user_index) {
     return kernel::X_ERROR_INVALID_PARAMETER;
   }
   if (GetXAMSettings().headless->Get() || !HasWindow()) {
+    return kernel::X_ERROR_SUCCESS;
+  }
+  if (FriendsPrompt friends; FriendPrompt(friends)) {
+    ui::PromptConfig config{.title = "Friends", .body = friends.body};
+    std::vector<size_t> buttons;
+    for (size_t i = 0; i < FriendsPrompt::kButtons; ++i) {
+      if (friends.buttons[i][0]) {
+        config.buttons.push_back(friends.buttons[i]);
+        buttons.push_back(i);
+      }
+    }
+    if (config.buttons.empty()) {
+      config.buttons = {"OK"};
+    }
+    XAMDispatchPrompt(
+        std::move(config),
+        [buttons](const ui::PromptResult& picked) -> kernel::X_RESULT {
+          const auto index = static_cast<size_t>(picked.button);
+          if (!picked.canceled && index < buttons.size()) {
+            ChooseFriendPrompt(buttons[index]);
+          }
+          return kernel::X_ERROR_SUCCESS;
+        },
+        0);
     return kernel::X_ERROR_SUCCESS;
   }
   XAMDispatchPrompt(
