@@ -36,6 +36,7 @@
 #include "xam/stub_log.h"
 #include <rex/kernel/types/content.h>
 #include "xam/xam_bodies.h"
+#include "xam/xam_friends.h"
 
 namespace rex {
 namespace xam {
@@ -390,8 +391,8 @@ u32 XamUserGetMembershipTier_entry(u32 user_index) {
   return 6;
 }
 
-u32 XamUserAreUsersFriends_entry(u32 user_index, [[maybe_unused]] u32 unk1,
-                                 [[maybe_unused]] u32 unk2, MappedU32 out_value,
+u32 XamUserAreUsersFriends_entry(u32 user_index, u32 xuids_ptr, u32 xuid_count,
+                                 MappedU32 out_value,
                                  u32 overlapped_ptr) {
   u32 are_friends = 0;
   kernel::X_RESULT result;
@@ -404,7 +405,8 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, [[maybe_unused]] u32 unk1,
       if (user_profile.GetSigninState() == 0) {
         result = kernel::X_ERROR_NOT_LOGGED_ON;
       } else {
-        are_friends = 0;
+        are_friends =
+            xuids_ptr && AllFriends(CurrentTitle().membase.TranslateVirtual<const uint64_t*>(xuids_ptr), xuid_count);
         result = kernel::X_ERROR_SUCCESS;
       }
     } else {
