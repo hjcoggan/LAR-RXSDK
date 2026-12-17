@@ -15,6 +15,7 @@
 #include <rex/platform/thread.h>
 #include <rex/xam/title_lifecycle.h>
 #include "xam/stub_log.h"
+#include "xam/xam_friends.h"
 
 #include <cstring>
 
@@ -131,10 +132,16 @@ kernel::X_HRESULT XLiveBaseApp::DispatchMessageSync(u32 message, u32 buffer_ptr,
       return kernel::X_E_SUCCESS;
     }
     case 0x00058020: {
+      if (HasFriendsHandlers()) {
+        return CreateFriendsEnumerator(membase_, buffer_length);
+      }
       REX_XAM_STUB("CXLiveFriends::Enumerate({:08X}, {:08X})", buffer_ptr, buffer_length);
       return kernel::X_E_FAIL;
     }
     case 0x00058023: {
+      if (HasFriendsHandlers()) {
+        return ReadAcceptedInvite(membase_, buffer_length);
+      }
       REX_XAM_STUB("CXLiveMessaging::XMessageGameInviteGetAcceptedInfo({:08X}, {:08X})", buffer_ptr,
                    buffer_length);
       return kernel::X_E_FAIL;
