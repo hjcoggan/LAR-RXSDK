@@ -20,6 +20,7 @@
 #include "xam/mcla_online.h"
 #include "xam/mcla_online_protocol.h"
 #include "xam/stub_log.h"
+#include "xam/xam_friends.h"
 
 #include <algorithm>
 #include <chrono>
@@ -175,23 +176,7 @@ u32 WriteRelaySearchResults(const rex::memory::GuestMembase& membase, kernel::IS
     const u32 max_players = s.max_players;
     const u32 cur_players = s.cur_players;
 
-    // XSESSION_INFO.sessionID (8 bytes)
-    memory::store_and_swap<u64>(r + 0, session_id);
-    // XSESSION_INFO.hostAddress.ina (4 bytes, network order)
-    memory::store_and_swap<u32>(r + 8, virtual_ip);
-    // XSESSION_INFO.hostAddress.inaOnline (4 bytes)
-    memory::store_and_swap<u32>(r + 12, virtual_ip);
-    // XSESSION_INFO.hostAddress.wPortOnline (2 bytes)
-    memory::store_and_swap<u16>(r + 16, host_port);
-    // XSESSION_INFO.hostAddress.abEnet (6 bytes)
-    const u8 mac[6] = {0xCC, 0xCC, 0xCC, 0xCC, static_cast<u8>((virtual_ip >> 8) & 0xFF),
-                       static_cast<u8>(virtual_ip & 0xFF)};
-    std::memcpy(r + 18, mac, 6);
-    // XSESSION_INFO.hostAddress.abOnline (20 bytes)
-    std::memset(r + 24, 0, 20);
-    // XSESSION_INFO.keyExchangeKey (16 bytes)
-    const u8 key[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    std::memcpy(r + 44, key, 16);
+    WriteSessionInfo(r, session_id, virtual_ip, host_port);
 
     // dwOpenPublicSlots
     memory::store_and_swap<u32>(r + 60, max_players - cur_players);
