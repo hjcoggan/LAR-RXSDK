@@ -178,12 +178,57 @@ void TestRotateLeftWords() {
   }
 }
 
+VRegister LegacyShiftRightBytes(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 16; ++i) vD.u8[i] = vA.u8[i] >> (vB.u8[i] & 7);
+  return vD;
+}
+
+VRegister ScalarShiftRightBytes(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 16; ++i) {
+    const u8 value = vA.u8[i];
+    vD.u8[i] = static_cast<u8>(value >> (vB.u8[i] & 7));
+  }
+  return vD;
+}
+
+void TestShiftRightByteLanes() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    alignas(16) VRegister got_logical;
+    Store(got_logical.u8, ShiftRightLanes<u8>(Load(a.u8), Load(b.u8)));
+    const VRegister want_logical = LegacyShiftRightBytes(a, b);
+    const VRegister scalar_logical = ScalarShiftRightBytes(a, b);
+    Check(std::memcmp(got_logical.u8, want_logical.u8, 16) == 0, "vsrb", "legacy oracle",
+          case_no);
+    Check(std::memcmp(got_logical.u8, scalar_logical.u8, 16) == 0, "vsrb", "scalar oracle",
+          case_no);
+    ++case_no;
+  };
+  for (int count = 0; count < 8; ++count) {
+    for (int block = 0; block < 16; ++block) {
+      VRegister a, b;
+      for (int i = 0; i < 16; ++i) {
+        a.u8[i] = static_cast<u8>(block * 16 + i);
+        b.u8[i] = static_cast<u8>(count | ((i & 7) << 4) | (count == 0 && i == 3 ? 0x80 : 0));
+      }
+      check(a, b);
+    }
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+}
+
 }  // namespace
 
 int main() {
   std::printf("target path: %s\n", PathName());
   TestPermuteBytes();
   TestRotateLeftWords();
+  TestShiftRightByteLanes();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

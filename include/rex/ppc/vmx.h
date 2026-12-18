@@ -391,6 +391,34 @@ inline simde__m128i ShiftRightLanes<i16>(simde__m128i a, simde__m128i count) {
   return simde_mm_packs_epi32(r_lo, r_hi);
 }
 
+/** Shifts 8 bit lanes right logically by per lane counts, masked to 3 bits. */
+template <>
+inline simde__m128i ShiftRightLanes<u8>(simde__m128i a, simde__m128i count) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  // Clang widens this to the 256 bit word shift and narrows it in five instructions.
+  alignas(16) u8 values[16];
+  alignas(16) u8 counts[16];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(values), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(counts), count);
+  for (int i = 0; i < 16; ++i) {
+    values[i] = static_cast<u8>(values[i] >> (counts[i] & 7));
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
+#else
+  const simde__m128i mask1 = simde_mm_set1_epi16(0x7F7F);
+  const simde__m128i mask2 = simde_mm_set1_epi16(0x3F3F);
+  const simde__m128i mask4 = simde_mm_set1_epi16(0x0F0F);
+  simde__m128i r = a;
+  r = simde_mm_blendv_epi8(r, simde_mm_and_si128(simde_mm_srli_epi16(r, 1), mask1),
+                           simde_mm_slli_epi16(count, 7));
+  r = simde_mm_blendv_epi8(r, simde_mm_and_si128(simde_mm_srli_epi16(r, 2), mask2),
+                           simde_mm_slli_epi16(count, 6));
+  r = simde_mm_blendv_epi8(r, simde_mm_and_si128(simde_mm_srli_epi16(r, 4), mask4),
+                           simde_mm_slli_epi16(count, 5));
+  return r;
+#endif
+}
+
 /** Rotates each lane left by the count in the same lane. */
 template <typename T>
 simde__m128i RotateLeftLanes(simde__m128i a, simde__m128i count);
