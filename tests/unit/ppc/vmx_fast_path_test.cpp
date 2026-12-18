@@ -1197,6 +1197,10 @@ void TestPackD3D() {
     }
   }
   for (int i = 64; i < 96; ++i) inputs[i] = RandomRegister();
+  for (int lane = 0; lane < 4; ++lane) {
+    inputs[64].u32[lane] = 0x404000FFu;  // offset 255: largest in-range type 0 field
+    inputs[65].u32[lane] = 0x40400100u;  // offset 256: first saturating type 0 field
+  }
   int case_no = 0;
   RunPackType<0>(inputs, case_no);
   RunPackType<1>(inputs, case_no);
@@ -1304,6 +1308,13 @@ void TestConvertSaturate() {
     }
     check(in);
   }
+  const float const_in[4] = {5.0e9f, __builtin_inff(), __builtin_nanf(""), -1.0f};
+  alignas(16) u32 const_out[4];
+  simde_mm_store_si128(
+      reinterpret_cast<simde__m128i*>(const_out),
+      ConvertSaturate<u32, f32>(simde_mm_load_ps(const_in)));
+  const u32 expected[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u};
+  Check(std::memcmp(const_out, expected, 16) == 0, "vctuxs", "constant fold", case_no);
 }
 
 }  // namespace
