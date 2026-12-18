@@ -1450,6 +1450,69 @@ void TestSaturatingAddSub() {
   }
 }
 
+template <typename To, typename From>
+void CheckSaturatingPack(const VRegister& va, const VRegister& vb, int& case_no) {
+  constexpr int kSrcLanes = 16 / sizeof(From);
+  constexpr int kDstLanes = 16 / sizeof(To);
+  alignas(16) From av[kSrcLanes], bv[kSrcLanes];
+  alignas(16) To got[kDstLanes], want[kDstLanes];
+  std::memcpy(av, vb.u8, 16);
+  std::memcpy(bv, va.u8, 16);
+  const simde__m128i vi_a = Load(vb.u8);
+  const simde__m128i vi_b = Load(va.u8);
+  u8 sat = 0;
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got),
+                       SaturatingPack<To, From>(vi_a, vi_b, sat));
+  bool want_sat = false;
+  constexpr i64 low = std::is_signed_v<To> ? std::numeric_limits<To>::min() : 0;
+  constexpr i64 high = std::numeric_limits<To>::max();
+  auto pack_lane = [&](From value, To& out) {
+    const i64 wide = static_cast<i64>(value);
+    if (wide < low) {
+      out = static_cast<To>(low);
+      want_sat = true;
+    } else if (wide > high) {
+      out = static_cast<To>(high);
+      want_sat = true;
+    } else {
+      out = static_cast<To>(wide);
+    }
+  };
+  for (int i = 0; i < kSrcLanes; ++i) {
+    pack_lane(av[i], want[i]);
+    pack_lane(bv[i], want[kSrcLanes + i]);
+  }
+  constexpr u32 kSourceBits = sizeof(From) * 8;
+  const bool legacy_sat =
+      IsPackSaturating<kSourceBits, std::is_signed_v<To>>(vi_a, vi_b);
+  Check(std::memcmp(got, want, 16) == 0, "vpks", "scalar oracle", case_no);
+  Check(sat == want_sat, "vpks", "saturation flag", case_no);
+  Check(sat == legacy_sat, "vpks", "legacy flag", case_no);
+}
+
+void TestSaturatingPacks() {
+  int case_no = 0;
+  const VRegister edges[] = {
+      {},
+      {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+      {{0, 0, 1, 127, 128, 129, 255, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000,
+        0xFFFFFFFF, 0x100, 0xFEFF, 0x7F80}},
+  };
+  auto check = [&](const VRegister& va, const VRegister& vb) {
+    CheckSaturatingPack<u8, u16>(va, vb, case_no);
+    CheckSaturatingPack<u8, s16>(va, vb, case_no);
+    CheckSaturatingPack<i8, s16>(va, vb, case_no);
+    CheckSaturatingPack<u16, u32>(va, vb, case_no);
+    CheckSaturatingPack<u16, s32>(va, vb, case_no);
+    CheckSaturatingPack<i16, s32>(va, vb, case_no);
+  };
+  for (const VRegister& va : edges) {
+    for (const VRegister& vb : edges) check(va, vb);
+  }
+  for (int i = 0; i < 5000; ++i) check(RandomRegister(), RandomRegister());
+}
+
 }  // namespace
 
 int main() {
@@ -1474,6 +1537,7 @@ int main() {
   TestPackD3D();
   TestConvertSaturate();
   TestSaturatingAddSub();
+  TestSaturatingPacks();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

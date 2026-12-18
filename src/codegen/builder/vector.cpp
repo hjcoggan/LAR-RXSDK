@@ -30,19 +30,6 @@ namespace rex::codegen {
 namespace {
 
 /**
- * Emits the VSCR saturation bit update of a saturating add, subtract or pack. It runs before the
- * instruction so that vD may alias an operand.
- *
- * @param function The rex::ppc::simd saturation function with its template arguments
- */
-void EmitSaturation(BuilderContext& ctx, std::string_view function) {
-  ctx.Println(
-      "\tctx.vscr.sat |= u8(rex::ppc::simd::{}(simde_mm_load_si128((simde__m128i*){}.u8), "
-      "simde_mm_load_si128((simde__m128i*){}.u8)));",
-      function, ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
-}
-
-/**
  * Emits a saturating binary helper that returns the result and updates VSCR through an out flag.
  *
  * @param function The rex::ppc::simd helper name.
@@ -62,6 +49,26 @@ void EmitSaturatingBinary(BuilderContext& ctx, const char* function, const char*
               element_type);
   ctx.Println("\t\tctx.vscr.sat |= saturated;");
   ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.{}, result);", v_d, element_type);
+  ctx.Println("\t}}");
+}
+
+/**
+ * Emits a saturating pack helper that returns the result and updates VSCR through an out flag.
+ * The second source fills the low half of the result, matching the pack intrinsic order.
+ *
+ * @param function The rex::ppc::simd helper with its template arguments.
+ */
+void EmitSaturatingPack(BuilderContext& ctx, const char* function) {
+  const auto v_d = ctx.V(ctx.insn.operands[0]);
+  const auto v_a = ctx.V(ctx.insn.operands[1]);
+  const auto v_b = ctx.V(ctx.insn.operands[2]);
+  ctx.Println("\t{{");
+  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", v_b);
+  ctx.Println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.u8);", v_a);
+  ctx.Println("\t\tu8 saturated = 0;");
+  ctx.Println("\t\tsimde__m128i result = rex::ppc::simd::{}(a, b, saturated);", function);
+  ctx.Println("\t\tctx.vscr.sat |= saturated;");
+  ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.u8, result);", v_d);
   ctx.Println("\t}}");
 }
 
@@ -1114,12 +1121,7 @@ bool Build<PPC_INST_VSPLTW>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VPKSHUS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsPackSaturating<16, false>");
-  ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_packus_epi16(simde_mm_load_si128((simde__m128i*){}.s16), "
-      "simde_mm_load_si128((simde__m128i*){}.s16)));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[1]));
+  EmitSaturatingPack(ctx, "SaturatingPack<u8, s16>");
   return true;
 }
 
@@ -1156,15 +1158,7 @@ bool Build<PPC_INST_VPKUHUM>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VPKUHUS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsPackSaturating<16, false>");
-  // packus reads inputs as signed so unsigned saturation is custom, and vD may alias vA or vB
-  for (size_t i = 0; i < 8; i++) {
-    ctx.Println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (u8){}.u16[{}];", ctx.VTemp(), 15 - i,
-                ctx.V(ctx.insn.operands[1]), 7 - i, ctx.V(ctx.insn.operands[1]), 7 - i);
-    ctx.Println("\t{}.u8[{}] = {}.u16[{}] > 0xFF ? 0xFF : (u8){}.u16[{}];", ctx.VTemp(), 7 - i,
-                ctx.V(ctx.insn.operands[2]), 7 - i, ctx.V(ctx.insn.operands[2]), 7 - i);
-  }
-  ctx.Println("\t{} = {};", ctx.V(ctx.insn.operands[0]), ctx.VTemp());
+  EmitSaturatingPack(ctx, "SaturatingPack<u8, u16>");
   return true;
 }
 
@@ -1182,48 +1176,25 @@ bool Build<PPC_INST_VPKUWUM>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VPKUWUS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsPackSaturating<32, false>");
-  // packus reads inputs as signed so unsigned saturation is custom, and vD may alias vA or vB
-  for (size_t i = 0; i < 4; i++) {
-    ctx.Println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (u16){}.u32[{}];", ctx.VTemp(),
-                7 - i, ctx.V(ctx.insn.operands[1]), 3 - i, ctx.V(ctx.insn.operands[1]), 3 - i);
-    ctx.Println("\t{}.u16[{}] = {}.u32[{}] > 0xFFFF ? 0xFFFF : (u16){}.u32[{}];", ctx.VTemp(),
-                3 - i, ctx.V(ctx.insn.operands[2]), 3 - i, ctx.V(ctx.insn.operands[2]), 3 - i);
-  }
-  ctx.Println("\t{} = {};", ctx.V(ctx.insn.operands[0]), ctx.VTemp());
+  EmitSaturatingPack(ctx, "SaturatingPack<u16, u32>");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKSHSS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsPackSaturating<16, true>");
-  ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.s8, "
-      "simde_mm_packs_epi16(simde_mm_load_si128((simde__m128i*){}.s16), "
-      "simde_mm_load_si128((simde__m128i*){}.s16)));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[1]));
+  EmitSaturatingPack(ctx, "SaturatingPack<i8, s16>");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKSWSS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsPackSaturating<32, true>");
-  ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.s16, "
-      "simde_mm_packs_epi32(simde_mm_load_si128((simde__m128i*){}.s32), "
-      "simde_mm_load_si128((simde__m128i*){}.s32)));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[1]));
+  EmitSaturatingPack(ctx, "SaturatingPack<i16, s32>");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKSWUS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsPackSaturating<32, false>");
-  ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u16, "
-      "simde_mm_packus_epi32(simde_mm_load_si128((simde__m128i*){}.s32), "
-      "simde_mm_load_si128((simde__m128i*){}.s32)));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[2]), ctx.V(ctx.insn.operands[1]));
+  EmitSaturatingPack(ctx, "SaturatingPack<u16, s32>");
   return true;
 }
 

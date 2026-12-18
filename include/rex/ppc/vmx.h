@@ -786,6 +786,15 @@ template <bool Signed>
 
 namespace detail {
 
+/** Reports whether any byte of a vector is nonzero. */
+inline bool AnyLaneNonZero(simde__m128i value) noexcept {
+#if defined(__SSE4_1__)
+  return !simde_mm_testz_si128(value, value);
+#else
+  return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(value, simde_mm_setzero_si128())) != 0xFFFF;
+#endif
+}
+
 /**
  * Reports whether a saturating result differs from the wrapped one in any lane.
  *
@@ -948,6 +957,89 @@ inline simde__m128i SaturatingSub<u32>(simde__m128i a, simde__m128i b, u8& satur
 }
 
 /**
+ * Packs two vectors with saturation and reports whether any lane clamped.
+ *
+ * The first argument fills the low half of the result and the second the high half.
+ *
+ * @tparam To The destination element type: u8, i8, u16 or i16.
+ * @tparam From The source element type: u16, s16, u32 or s32.
+ * @param a The source for the low half.
+ * @param b The source for the high half.
+ * @param saturated Set to 1 when any source lane lies outside the destination range.
+ * @return The packed result.
+ */
+template <typename To, typename From>
+simde__m128i SaturatingPack(simde__m128i a, simde__m128i b, u8& saturated) noexcept;
+
+/** Saturating pack of unsigned halfwords to unsigned bytes (vpkuhus). */
+template <>
+inline simde__m128i SaturatingPack<u8, u16>(simde__m128i a, simde__m128i b,
+                                            u8& saturated) noexcept {
+  const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(0xFF00));
+  saturated =
+      detail::AnyLaneNonZero(simde_mm_and_si128(simde_mm_or_si128(a, b), high_mask)) ? 1 : 0;
+  const simde__m128i max_value = simde_mm_set1_epi16(0x00FF);
+  return simde_mm_packus_epi16(simde_mm_min_epu16(a, max_value),
+                               simde_mm_min_epu16(b, max_value));
+}
+
+/** Saturating pack of signed halfwords to unsigned bytes (vpkshus). */
+template <>
+inline simde__m128i SaturatingPack<u8, s16>(simde__m128i a, simde__m128i b,
+                                            u8& saturated) noexcept {
+  const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(0xFF00));
+  saturated =
+      detail::AnyLaneNonZero(simde_mm_and_si128(simde_mm_or_si128(a, b), high_mask)) ? 1 : 0;
+  return simde_mm_packus_epi16(a, b);
+}
+
+/** Saturating pack of signed halfwords to signed bytes (vpkshss). */
+template <>
+inline simde__m128i SaturatingPack<i8, s16>(simde__m128i a, simde__m128i b,
+                                            u8& saturated) noexcept {
+  const simde__m128i low = simde_mm_set1_epi16(static_cast<i16>(-128));
+  const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(0xFF00));
+  const simde__m128i outside = simde_mm_and_si128(
+      simde_mm_or_si128(simde_mm_sub_epi16(a, low), simde_mm_sub_epi16(b, low)), high_mask);
+  saturated = detail::AnyLaneNonZero(outside) ? 1 : 0;
+  return simde_mm_packs_epi16(a, b);
+}
+
+/** Saturating pack of unsigned words to unsigned halfwords (vpkuwus). */
+template <>
+inline simde__m128i SaturatingPack<u16, u32>(simde__m128i a, simde__m128i b,
+                                             u8& saturated) noexcept {
+  const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(0xFFFF0000u));
+  saturated =
+      detail::AnyLaneNonZero(simde_mm_and_si128(simde_mm_or_si128(a, b), high_mask)) ? 1 : 0;
+  const simde__m128i max_value = simde_mm_set1_epi32(0xFFFF);
+  return simde_mm_packus_epi32(simde_mm_min_epu32(a, max_value),
+                               simde_mm_min_epu32(b, max_value));
+}
+
+/** Saturating pack of signed words to unsigned halfwords (vpkswus). */
+template <>
+inline simde__m128i SaturatingPack<u16, s32>(simde__m128i a, simde__m128i b,
+                                             u8& saturated) noexcept {
+  const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(0xFFFF0000u));
+  saturated =
+      detail::AnyLaneNonZero(simde_mm_and_si128(simde_mm_or_si128(a, b), high_mask)) ? 1 : 0;
+  return simde_mm_packus_epi32(a, b);
+}
+
+/** Saturating pack of signed words to signed halfwords (vpkswss). */
+template <>
+inline simde__m128i SaturatingPack<i16, s32>(simde__m128i a, simde__m128i b,
+                                             u8& saturated) noexcept {
+  const simde__m128i low = simde_mm_set1_epi32(static_cast<i32>(-32768));
+  const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(0xFFFF0000u));
+  const simde__m128i outside = simde_mm_and_si128(
+      simde_mm_or_si128(simde_mm_sub_epi32(a, low), simde_mm_sub_epi32(b, low)), high_mask);
+  saturated = detail::AnyLaneNonZero(outside) ? 1 : 0;
+  return simde_mm_packs_epi32(a, b);
+}
+
+/**
  * Reports whether a saturating vector add clamps any lane.
  *
  * @tparam Bits The element width, 8, 16 or 32.
@@ -1013,12 +1105,37 @@ template <u32 SourceBits, bool SignedDest>
   constexpr u32 kRange = (1u << kDestBits) - 1;
   constexpr u32 kLow = SignedDest ? (0u - (1u << (kDestBits - 1))) : 0u;
   if constexpr (SourceBits == 16) {
+#if defined(__SSE4_1__)
+    const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(~kRange));
+    simde__m128i first = a;
+    simde__m128i second = b;
+    if constexpr (kLow != 0) {
+      const simde__m128i low = simde_mm_set1_epi16(static_cast<i16>(kLow));
+      first = simde_mm_sub_epi16(first, low);
+      second = simde_mm_sub_epi16(second, low);
+    }
+    return detail::AnyLaneNonZero(
+        simde_mm_and_si128(simde_mm_or_si128(first, second), high_mask));
+#else
     const auto low = simde_mm_set1_epi16(static_cast<i16>(kLow));
     const auto range = simde_mm_set1_epi16(static_cast<i16>(kRange));
     const auto outside = simde_mm_or_si128(simde_mm_subs_epu16(simde_mm_sub_epi16(a, low), range),
                                            simde_mm_subs_epu16(simde_mm_sub_epi16(b, low), range));
     return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(outside, simde_mm_setzero_si128())) != 0xFFFF;
+#endif
   } else {
+#if defined(__SSE4_1__)
+    const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(~kRange));
+    simde__m128i first = a;
+    simde__m128i second = b;
+    if constexpr (kLow != 0) {
+      const simde__m128i low = simde_mm_set1_epi32(static_cast<i32>(kLow));
+      first = simde_mm_sub_epi32(first, low);
+      second = simde_mm_sub_epi32(second, low);
+    }
+    return detail::AnyLaneNonZero(
+        simde_mm_and_si128(simde_mm_or_si128(first, second), high_mask));
+#else
     const auto low = simde_mm_set1_epi32(static_cast<i32>(kLow));
     const auto range = simde_mm_set1_epi32(static_cast<i32>(kRange));
     const auto first = simde_mm_sub_epi32(a, low);
@@ -1027,6 +1144,7 @@ template <u32 SourceBits, bool SignedDest>
         simde_mm_and_si128(simde_mm_cmpeq_epi32(simde_mm_max_epu32(first, range), range),
                            simde_mm_cmpeq_epi32(simde_mm_max_epu32(second, range), range));
     return simde_mm_movemask_epi8(inside) != 0xFFFF;
+#endif
   }
 }
 
