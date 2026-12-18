@@ -124,17 +124,6 @@ alignas(16) inline constexpr u8 kVectorShiftTableR[] = {
 template <typename T>
 using VectorOf = std::conditional_t<std::is_floating_point_v<T>, simde__m128, simde__m128i>;
 
-/** Adds the lanes of two vectors with saturation. */
-template <typename T>
-simde__m128i AddSaturate(simde__m128i a, simde__m128i b);
-
-/** Adds unsigned 32 bit lanes with saturation. */
-template <>
-inline simde__m128i AddSaturate<u32>(simde__m128i a, simde__m128i b) {
-  return simde_mm_add_epi32(
-      a, simde_mm_min_epu32(simde_mm_xor_si128(a, simde_mm_cmpeq_epi32(a, a)), b));
-}
-
 /** Averages the lanes of two vectors. */
 template <typename T>
 simde__m128i Average(simde__m128i a, simde__m128i b);
@@ -1081,115 +1070,6 @@ inline simde__m128i SaturatingPack<i16, i32>(simde__m128i a, simde__m128i b,
       simde_mm_or_si128(simde_mm_sub_epi32(a, low), simde_mm_sub_epi32(b, low)), high_mask);
   saturated = detail::AnyLaneNonZero(outside) ? 1 : 0;
   return simde_mm_packs_epi32(a, b);
-}
-
-/**
- * Reports whether a saturating vector add clamps any lane.
- *
- * @tparam Bits The element width, 8, 16 or 32.
- * @tparam Signed True for the signed forms, false for the unsigned ones.
- * @return True when a lane overflows its element range.
- */
-template <u32 Bits, bool Signed>
-[[nodiscard]] inline bool IsAddSaturating(simde__m128i a, simde__m128i b) noexcept {
-  if constexpr (Bits == 8) {
-    return detail::AnyLaneDiffers(simde_mm_add_epi8(a, b),
-                                  Signed ? simde_mm_adds_epi8(a, b) : simde_mm_adds_epu8(a, b));
-  } else if constexpr (Bits == 16) {
-    return detail::AnyLaneDiffers(simde_mm_add_epi16(a, b),
-                                  Signed ? simde_mm_adds_epi16(a, b) : simde_mm_adds_epu16(a, b));
-  } else if constexpr (Signed) {
-    const auto sum = simde_mm_add_epi32(a, b);
-    const auto overflow =
-        simde_mm_and_si128(simde_mm_xor_si128(a, sum), simde_mm_xor_si128(b, sum));
-    return simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0;
-  } else {
-    const auto sum = simde_mm_add_epi32(a, b);
-    return simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(simde_mm_max_epu32(a, sum), sum)) != 0xFFFF;
-  }
-}
-
-/**
- * Reports whether a saturating vector subtract clamps any lane.
- *
- * @tparam Bits The element width, 8, 16 or 32.
- * @tparam Signed True for the signed forms, false for the unsigned ones.
- * @param a The minuend.
- * @param b The subtrahend.
- * @return True when a lane overflows its element range.
- */
-template <u32 Bits, bool Signed>
-[[nodiscard]] inline bool IsSubSaturating(simde__m128i a, simde__m128i b) noexcept {
-  if constexpr (Bits == 8) {
-    return detail::AnyLaneDiffers(simde_mm_sub_epi8(a, b),
-                                  Signed ? simde_mm_subs_epi8(a, b) : simde_mm_subs_epu8(a, b));
-  } else if constexpr (Bits == 16) {
-    return detail::AnyLaneDiffers(simde_mm_sub_epi16(a, b),
-                                  Signed ? simde_mm_subs_epi16(a, b) : simde_mm_subs_epu16(a, b));
-  } else if constexpr (Signed) {
-    const auto difference = simde_mm_sub_epi32(a, b);
-    const auto overflow =
-        simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, difference));
-    return simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0;
-  } else {
-    return simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(simde_mm_max_epu32(a, b), a)) != 0xFFFF;
-  }
-}
-
-/**
- * Reports whether a saturating vector pack clamps any lane of its two operands.
- *
- * @tparam SourceBits The source element width, 16 or 32.
- * @tparam SignedDest True when the packed elements are signed.
- * @return True when a source element lies outside the range of the packed element.
- */
-template <u32 SourceBits, bool SignedDest>
-[[nodiscard]] inline bool IsPackSaturating(simde__m128i a, simde__m128i b) noexcept {
-  constexpr u32 kDestBits = SourceBits / 2;
-  constexpr u32 kRange = (1u << kDestBits) - 1;
-  constexpr u32 kLow = SignedDest ? (0u - (1u << (kDestBits - 1))) : 0u;
-  if constexpr (SourceBits == 16) {
-#if defined(__SSE4_1__)
-    const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(~kRange));
-    simde__m128i first = a;
-    simde__m128i second = b;
-    if constexpr (kLow != 0) {
-      const simde__m128i low = simde_mm_set1_epi16(static_cast<i16>(kLow));
-      first = simde_mm_sub_epi16(first, low);
-      second = simde_mm_sub_epi16(second, low);
-    }
-    return detail::AnyLaneNonZero(
-        simde_mm_and_si128(simde_mm_or_si128(first, second), high_mask));
-#else
-    const auto low = simde_mm_set1_epi16(static_cast<i16>(kLow));
-    const auto range = simde_mm_set1_epi16(static_cast<i16>(kRange));
-    const auto outside = simde_mm_or_si128(simde_mm_subs_epu16(simde_mm_sub_epi16(a, low), range),
-                                           simde_mm_subs_epu16(simde_mm_sub_epi16(b, low), range));
-    return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(outside, simde_mm_setzero_si128())) != 0xFFFF;
-#endif
-  } else {
-#if defined(__SSE4_1__)
-    const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(~kRange));
-    simde__m128i first = a;
-    simde__m128i second = b;
-    if constexpr (kLow != 0) {
-      const simde__m128i low = simde_mm_set1_epi32(static_cast<i32>(kLow));
-      first = simde_mm_sub_epi32(first, low);
-      second = simde_mm_sub_epi32(second, low);
-    }
-    return detail::AnyLaneNonZero(
-        simde_mm_and_si128(simde_mm_or_si128(first, second), high_mask));
-#else
-    const auto low = simde_mm_set1_epi32(static_cast<i32>(kLow));
-    const auto range = simde_mm_set1_epi32(static_cast<i32>(kRange));
-    const auto first = simde_mm_sub_epi32(a, low);
-    const auto second = simde_mm_sub_epi32(b, low);
-    const auto inside =
-        simde_mm_and_si128(simde_mm_cmpeq_epi32(simde_mm_max_epu32(first, range), range),
-                           simde_mm_cmpeq_epi32(simde_mm_max_epu32(second, range), range));
-    return simde_mm_movemask_epi8(inside) != 0xFFFF;
-#endif
-  }
 }
 
 namespace detail {
