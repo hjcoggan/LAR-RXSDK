@@ -273,14 +273,7 @@ template <>
 inline simde__m128i ConvertSaturate<u32, f32>(simde__m128 src1) {
 #if defined(__AVX512F__) && defined(__AVX512VL__)
   const simde__m128 nonnegative = simde_mm_max_ps(src1, simde_mm_setzero_ps());
-  using FloatVector = f32 __attribute__((vector_size(16)));
-  using WordVector = u32 __attribute__((vector_size(16)));
-  FloatVector floats;
-  std::memcpy(&floats, &nonnegative, sizeof(floats));
-  const WordVector words = __builtin_convertvector(floats, WordVector);
-  simde__m128i result;
-  std::memcpy(&result, &words, sizeof(result));
-  return result;
+  return _mm_cvttps_epu32(nonnegative);
 #else
   simde__m128 nan_mask = simde_mm_cmpunord_ps(src1, src1);
   simde__m128 neg_mask = simde_mm_cmplt_ps(src1, simde_mm_setzero_ps());
