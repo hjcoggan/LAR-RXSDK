@@ -36,10 +36,118 @@ LEVELS = [
     ("avx512vbmi+vl", ["-march=znver5"]),
     ("znver5-novbmi", ["-march=znver5", "-mno-avx512vbmi"]),
 ]
+LEVEL_FEATURES = {
+    "sse4.1": ("sse4.1",),
+    "avx2": ("avx2", "fma", "f16c", "movbe", "bmi1", "bmi2", "lzcnt"),
+    "avx512f+vl": ("avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl"),
+    "avx512vbmi+vl": (
+        "avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl", "avx512ifma",
+        "avx512vbmi", "avx512vbmi2", "gfni", "vaes", "vpclmulqdq", "avx512vnni",
+        "avx512bitalg", "avx512vpopcntdq",
+    ),
+    "znver5-novbmi": (
+        "avx512f", "avx512dq", "avx512cd", "avx512bw", "avx512vl", "avx512ifma",
+        "avx512vbmi2", "gfni", "vaes", "vpclmulqdq", "avx512vnni", "avx512bitalg",
+        "avx512vpopcntdq",
+    ),
+}
 PROGRAMS = [
     ("vmx_fast_path_test.cpp", "vmx_fast_path_test", []),
     ("vmx_store_ordering_test.cpp", "vmx_store_ordering_test", []),
 ]
+
+FEATURE_PROBE_SOURCE = r"""
+#include <cstdio>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+static void probe_cpuid(unsigned leaf, unsigned sub, unsigned out[4]) {
+  int regs[4];
+  __cpuidex(regs, static_cast<int>(leaf), static_cast<int>(sub));
+  for (int i = 0; i < 4; ++i) out[i] = static_cast<unsigned>(regs[i]);
+}
+static unsigned long long probe_xgetbv0() { return _xgetbv(0); }
+#else
+#include <cpuid.h>
+static void probe_cpuid(unsigned leaf, unsigned sub, unsigned out[4]) {
+  __cpuid_count(leaf, sub, out[0], out[1], out[2], out[3]);
+}
+static unsigned long long probe_xgetbv0() {
+  unsigned lo = 0, hi = 0;
+  __asm__ __volatile__("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+  return (static_cast<unsigned long long>(hi) << 32) | lo;
+}
+#endif
+
+int main() {
+  unsigned max_basic[4] = {};
+  probe_cpuid(0, 0, max_basic);
+  const unsigned max_leaf = max_basic[0];
+  unsigned one[4] = {};
+  if (max_leaf >= 1) probe_cpuid(1, 0, one);
+  unsigned seven[4] = {};
+  if (max_leaf >= 7) probe_cpuid(7, 0, seven);
+  unsigned max_ext[4] = {};
+  unsigned ext[4] = {};
+  probe_cpuid(0x80000000u, 0, max_ext);
+  if (max_ext[0] >= 0x80000001u) probe_cpuid(0x80000001u, 0, ext);
+  const bool xsave = (one[2] & (1u << 26)) != 0;
+  const bool osxsave = (one[2] & (1u << 27)) != 0;
+  unsigned long long xcr0 = 0;
+  if (xsave && osxsave) xcr0 = probe_xgetbv0();
+  const bool avx_os = xsave && osxsave && ((xcr0 & 0x6u) == 0x6u);
+  const bool avx512_os = avx_os && ((xcr0 & 0xE6u) == 0xE6u);
+  const bool has7 = max_leaf >= 7;
+  const bool sse41 = (one[2] & (1u << 19)) != 0;
+  const bool avx2 = avx_os && has7 && ((seven[1] & (1u << 5)) != 0);
+  const bool fma = avx_os && ((one[2] & (1u << 12)) != 0);
+  const bool f16c = avx_os && ((one[2] & (1u << 29)) != 0);
+  const bool movbe = (one[2] & (1u << 22)) != 0;
+  const bool bmi1 = has7 && ((seven[1] & (1u << 3)) != 0);
+  const bool bmi2 = has7 && ((seven[1] & (1u << 8)) != 0);
+  const bool lzcnt = (ext[2] & (1u << 5)) != 0;
+  const bool avx512f = avx512_os && has7 && ((seven[1] & (1u << 16)) != 0);
+  const bool avx512dq = avx512_os && has7 && ((seven[1] & (1u << 17)) != 0);
+  const bool avx512ifma = avx512_os && has7 && ((seven[1] & (1u << 21)) != 0);
+  const bool avx512cd = avx512_os && has7 && ((seven[1] & (1u << 28)) != 0);
+  const bool avx512bw = avx512_os && has7 && ((seven[1] & (1u << 30)) != 0);
+  const bool avx512vl = avx512_os && has7 && ((seven[1] & (1u << 31)) != 0);
+  const bool avx512vbmi = avx512_os && has7 && ((seven[2] & (1u << 1)) != 0);
+  const bool avx512vbmi2 = avx512_os && has7 && ((seven[2] & (1u << 6)) != 0);
+  const bool gfni = has7 && ((seven[2] & (1u << 8)) != 0);
+  const bool vaes = has7 && ((seven[2] & (1u << 9)) != 0);
+  const bool vpclmulqdq = has7 && ((seven[2] & (1u << 10)) != 0);
+  const bool avx512vnni = avx512_os && has7 && ((seven[2] & (1u << 11)) != 0);
+  const bool avx512bitalg = avx512_os && has7 && ((seven[2] & (1u << 12)) != 0);
+  const bool avx512vpopcntdq = avx512_os && has7 && ((seven[2] & (1u << 14)) != 0);
+  auto emit = [](const char* name, bool present) {
+    if (present) std::puts(name);
+  };
+  emit("sse4.1", sse41);
+  emit("avx2", avx2);
+  emit("fma", fma);
+  emit("f16c", f16c);
+  emit("movbe", movbe);
+  emit("bmi1", bmi1);
+  emit("bmi2", bmi2);
+  emit("lzcnt", lzcnt);
+  emit("avx512f", avx512f);
+  emit("avx512dq", avx512dq);
+  emit("avx512ifma", avx512ifma);
+  emit("avx512cd", avx512cd);
+  emit("avx512bw", avx512bw);
+  emit("avx512vl", avx512vl);
+  emit("avx512vbmi", avx512vbmi);
+  emit("avx512vbmi2", avx512vbmi2);
+  emit("gfni", gfni);
+  emit("vaes", vaes);
+  emit("vpclmulqdq", vpclmulqdq);
+  emit("avx512vnni", avx512vnni);
+  emit("avx512bitalg", avx512bitalg);
+  emit("avx512vpopcntdq", avx512vpopcntdq);
+  return 0;
+}
+"""
 
 
 def resolve_simde_includes(values: list[str]) -> list[Path]:
@@ -66,7 +174,29 @@ def resolve_simde_includes(values: list[str]) -> list[Path]:
     return includes
 
 
-def main() -> int:
+def missing_features(level_name: str, features: set[str]) -> list[str]:
+    return [feature for feature in LEVEL_FEATURES.get(level_name, ()) if feature not in features]
+
+
+def detect_host_features(clang: str, build: Path) -> set[str]:
+    source = build / "cpu-features-probe.cpp"
+    exe = build / ("cpu-features-probe.exe" if os.name == "nt" else "cpu-features-probe")
+    source.write_text(FEATURE_PROBE_SOURCE, encoding="utf-8", newline="\n")
+    compiled = subprocess.run(
+        [clang, "-std=c++23", "-O2", str(source), "-o", str(exe)],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    if compiled.returncode:
+        raise SystemExit(f"CPU feature probe failed to compile:\n{compiled.stdout}{compiled.stderr}")
+    probed = subprocess.run(
+        [str(exe)], capture_output=True, text=True, check=False, timeout=30,
+    )
+    if probed.returncode:
+        raise SystemExit(f"CPU feature probe failed with exit {probed.returncode}:\n{probed.stdout}{probed.stderr}")
+    return {line.strip() for line in probed.stdout.splitlines() if line.strip()}
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--clang",
@@ -94,7 +224,7 @@ def main() -> int:
         default="0.4",
         help="duration passed to each ordering litmus (default 0.4)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not args.clang:
         raise SystemExit("No clang++ found: pass --clang <clang++> or set CLANGXX.")
     clang = str(Path(args.clang).resolve()) if Path(args.clang).exists() else args.clang
@@ -115,12 +245,19 @@ def main() -> int:
         build = Path(temp.name)
     suffix = ".exe" if os.name == "nt" else ""
     failures = 0
+    skipped = 0
     try:
+        features = detect_host_features(clang, build)
         for source_name, stem, test_args in PROGRAMS:
             source = ROOT / TESTS / source_name
             if not source.is_file():
                 raise SystemExit(f"Missing test source: {source}")
             for level_name, level_flags in LEVELS:
+                missing = missing_features(level_name, features)
+                if missing:
+                    skipped += 1
+                    print(f"SKIP {stem} {level_name}: host CPU lacks {', '.join(missing)}", flush=True)
+                    continue
                 exe = build / f"{stem}-{level_name}{suffix}"
                 command = [clang, *BASE_FLAGS, *level_flags, *include_flags, str(source), "-o", str(exe)]
                 compiled = subprocess.run(command, capture_output=True, text=True, check=False)
@@ -150,7 +287,9 @@ def main() -> int:
     if failures:
         print(f"FAIL vmx helper tests: {failures} failed compile/run step(s)", flush=True)
         return 1
-    print(f"PASS vmx helper tests: {len(PROGRAMS)} programs x {len(LEVELS)} levels", flush=True)
+    suffix_note = f", {skipped} skipped" if skipped else ""
+    print(f"PASS vmx helper tests: {len(PROGRAMS)} programs x {len(LEVELS)} levels{suffix_note}",
+          flush=True)
     return 0
 
 

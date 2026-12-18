@@ -24,6 +24,14 @@ class VmxHelperTestRunnerTests(unittest.TestCase):
             self.assertEqual(runner.resolve_simde_includes([str(root)]), [root])
             self.assertEqual(runner.resolve_simde_includes([str(root / "simde")]), [root])
 
+    def test_missing_features_names_the_required_level_features(self) -> None:
+        self.assertEqual(runner.missing_features("sse4.1", {"sse4.1"}), [])
+        missing = runner.missing_features("avx512f+vl", {"sse4.1", "avx2"})
+        self.assertEqual(missing, list(runner.LEVEL_FEATURES["avx512f+vl"]))
+        self.assertIn("avx512f", missing)
+        self.assertNotIn("avx512vbmi", missing)
+        self.assertIn("avx512vbmi", runner.missing_features("avx512vbmi+vl", set()))
+
 
 if __name__ == "__main__":
     unittest.main()
