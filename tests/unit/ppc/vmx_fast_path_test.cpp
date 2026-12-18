@@ -765,6 +765,64 @@ void TestVmsum4() {
   Check(std::memcmp(got.u32, qnan, 16) == 0, "vmsum4", "lane 0 overflow", case_no);
 }
 
+void LegacyStoreVectorBytes(u8* host, const u8* bytes, u32 count) {
+  if (count == 16) {
+    std::memcpy(host, bytes, 16);
+  } else if (count >= 8) {
+    std::memcpy(host, bytes, 8);
+    std::memcpy(host + count - 8, bytes + count - 8, 8);
+  } else if (count >= 4) {
+    std::memcpy(host, bytes, 4);
+    std::memcpy(host + count - 4, bytes + count - 4, 4);
+  } else if (count >= 2) {
+    std::memcpy(host, bytes, 2);
+    std::memcpy(host + count - 2, bytes + count - 2, 2);
+  } else if (count == 1) {
+    host[0] = bytes[0];
+  }
+}
+
+void LegacyStoreVectorLeft(u8* host, u32 ea, simde__m128i v) {
+  alignas(16) u8 bytes[16];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(bytes), ToGuestByteOrder(v));
+  LegacyStoreVectorBytes(host, bytes, 16 - (ea & 0xF));
+}
+
+void TestStoreVectorLeft() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, u32 ea) {
+    const simde__m128i v = Load(a.u8);
+    alignas(16) u8 got_buf[48], legacy_buf[48], scalar_buf[48];
+    for (int i = 0; i < 48; ++i) {
+      got_buf[i] = legacy_buf[i] = scalar_buf[i] = 0xA5;
+    }
+    u8* got_host = got_buf + 16;
+    u8* legacy_host = legacy_buf + 16;
+    u8* scalar_host = scalar_buf + 16;
+    StoreVectorLeft(got_host, ea, v);
+    LegacyStoreVectorLeft(legacy_host, ea, v);
+    const u32 count = 16 - (ea & 0xF);
+    for (u32 i = 0; i < count; ++i) scalar_host[i] = a.u8[15 - i];
+    Check(std::memcmp(got_buf, legacy_buf, 48) == 0, "storevectorleft", "legacy oracle",
+          case_no);
+    Check(std::memcmp(got_buf, scalar_buf, 48) == 0, "storevectorleft", "scalar oracle",
+          case_no);
+    ++case_no;
+  };
+  const VRegister patterns[] = {
+      {},
+      {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+  };
+  for (int offset = 0; offset < 16; ++offset) {
+    for (const auto& a : patterns) check(a, static_cast<u32>(offset) | 0x12345600u);
+    for (int i = 0; i < 1000; ++i) {
+      const VRegister a = RandomRegister();
+      check(a, static_cast<u32>(NextRandom() & ~0xFu) | static_cast<u32>(offset));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -781,6 +839,7 @@ int main() {
   TestShiftLeftByteLanes();
   TestVmsum3();
   TestVmsum4();
+  TestStoreVectorLeft();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;
