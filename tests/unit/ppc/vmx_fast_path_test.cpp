@@ -47,6 +47,15 @@ void Store(void* p, simde__m128i v) {
   simde_mm_storeu_si128(static_cast<simde__m128i*>(p), v);
 }
 
+VRegister MakeRegister(u32 w0, u32 w1, u32 w2, u32 w3) {
+  VRegister v{};
+  v.u32[0] = w0;
+  v.u32[1] = w1;
+  v.u32[2] = w2;
+  v.u32[3] = w3;
+  return v;
+}
+
 uint64_t rng_state = 0x921ba6319e3779b9ull;
 
 uint64_t NextRandom() {
@@ -1413,8 +1422,18 @@ void TestSaturatingAddSub() {
       {},
       {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
       {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
-      {{0, 0, 1, 127, 128, 129, 255, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000,
-        0xFFFFFFFF, 0x100, 0xFEFF, 0x7F80}},
+      MakeRegister(0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u),
+      MakeRegister(0x01010101u, 0x01010101u, 0x01010101u, 0x01010101u),
+      MakeRegister(0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu, 0x7F7F7F7Fu),
+      MakeRegister(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u),
+      MakeRegister(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu),
+      MakeRegister(0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu),
+      MakeRegister(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u),
+      MakeRegister(0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u, 0xFFFF0000u),
+      MakeRegister(0x00FF00FFu, 0x00FF00FFu, 0x00FF00FFu, 0x00FF00FFu),
+      MakeRegister(0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu),
+      MakeRegister(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u),
+      MakeRegister(0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x00000001u),
   };
   for (const VRegister& va : edges) {
     for (const VRegister& vb : edges) {
@@ -1496,8 +1515,12 @@ void TestSaturatingPacks() {
       {},
       {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
       {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
-      {{0, 0, 1, 127, 128, 129, 255, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000,
-        0xFFFFFFFF, 0x100, 0xFEFF, 0x7F80}},
+      MakeRegister(0x010000FFu, 0x80007FFFu, 0xFFFFFFFEu, 0x00800000u),
+      MakeRegister(0xFF010080u, 0x7FFF8000u, 0x0000FFFFu, 0xFFFF0000u),
+      MakeRegister(0x7FFF7FFFu, 0x80008000u, 0x00FF00FFu, 0xFF00FF00u),
+      MakeRegister(0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x00000000u),
+      MakeRegister(0x0000FFFFu, 0x00010000u, 0x00008000u, 0xFFFF8000u),
+      MakeRegister(0x7FFFFFFFu, 0x80000000u, 0x0000FFFEu, 0x000000FFu),
   };
   auto check = [&](const VRegister& va, const VRegister& vb) {
     CheckSaturatingPack<u8, u16>(va, vb, case_no);
@@ -1547,15 +1570,15 @@ void TestCompareBoundFP() {
     Check(std::memcmp(got, want, 16) == 0, "vcmpbfp", "scalar oracle", case_no);
     ++case_no;
   };
-  const VRegister edges[] = {
-      {},
-      {{0, 0x3F800000, 0xBF800000, 0x40000000}},
-      {{0x00000000, 0x80000000, 0x7F800000, 0xFF800000}},
-      {{0x7FC00000, 0x7F800001, 0xFFC00001, 0x7F7FFFFF}},
-      {{0x3F800000, 0x3F800000, 0xBF800000, 0xBF800000}},
+  const u32 values[] = {
+      0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x40000000u,
+      0xC0000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7F800001u,
+      0xFFC00001u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x3F800001u, 0xBF800001u,
   };
-  for (const VRegister& va : edges) {
-    for (const VRegister& vb : edges) check(va, vb);
+  for (u32 av : values) {
+    for (u32 bv : values) {
+      check(MakeRegister(av, av, av, av), MakeRegister(bv, bv, bv, bv));
+    }
   }
   for (int i = 0; i < 10000; ++i) check(RandomRegister(), RandomRegister());
 }
