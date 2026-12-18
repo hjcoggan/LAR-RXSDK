@@ -904,10 +904,10 @@ inline simde__m128i SaturatingAdd<i32>(simde__m128i a, simde__m128i b, u8& satur
 /** Saturating unsigned word add (vadduws). */
 template <>
 inline simde__m128i SaturatingAdd<u32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
-  const simde__m128i wrapped = simde_mm_add_epi32(a, b);
-  const simde__m128i result =
-      simde_mm_add_epi32(a, simde_mm_min_epu32(simde_mm_xor_si128(a, simde_mm_cmpeq_epi32(a, a)), b));
-  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  const simde__m128i available = simde_mm_xor_si128(a, simde_mm_cmpeq_epi32(a, a));
+  const simde__m128i addend = simde_mm_min_epu32(available, b);
+  const simde__m128i result = simde_mm_add_epi32(a, addend);
+  saturated = detail::AnyLaneDiffers(addend, b) ? 1 : 0;
   return result;
 }
 
@@ -962,6 +962,7 @@ inline simde__m128i SaturatingSub<u16>(simde__m128i a, simde__m128i b, u8& satur
 /** Saturating signed word subtract (vsubsws). */
 template <>
 inline simde__m128i SaturatingSub<i32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+#if defined(__SSE4_1__) && !defined(__AVX512F__)
   const simde__m128i difference = simde_mm_sub_epi32(a, b);
   const simde__m128i overflow =
       simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, difference));
@@ -971,14 +972,31 @@ inline simde__m128i SaturatingSub<i32>(simde__m128i a, simde__m128i b, u8& satur
   return simde_mm_castps_si128(simde_mm_blendv_ps(
       simde_mm_castsi128_ps(difference), simde_mm_castsi128_ps(saturated_value),
       simde_mm_castsi128_ps(overflow)));
+#else
+  alignas(16) i32 av[4], bv[4], rv[4];
+  std::memcpy(av, &a, sizeof(av));
+  std::memcpy(bv, &b, sizeof(bv));
+  for (int i = 0; i < 4; ++i) {
+    const i64 difference = i64(av[i]) - i64(bv[i]);
+    rv[i] = difference > INT_MAX ? INT_MAX : difference < INT_MIN ? INT_MIN
+                                                                   : static_cast<i32>(difference);
+  }
+  simde__m128i result;
+  std::memcpy(&result, rv, sizeof(result));
+  const simde__m128i difference = simde_mm_sub_epi32(a, b);
+  const simde__m128i overflow =
+      simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, difference));
+  saturated = simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0 ? 1 : 0;
+  return result;
+#endif
 }
 
 /** Saturating unsigned word subtract (vsubuws). */
 template <>
 inline simde__m128i SaturatingSub<u32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
-  const simde__m128i wrapped = simde_mm_sub_epi32(a, b);
-  const simde__m128i result = simde_mm_sub_epi32(a, simde_mm_min_epu32(a, b));
-  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  const simde__m128i subtrahend = simde_mm_min_epu32(a, b);
+  const simde__m128i result = simde_mm_sub_epi32(a, subtrahend);
+  saturated = detail::AnyLaneDiffers(subtrahend, a) ? 1 : 0;
   return result;
 }
 
