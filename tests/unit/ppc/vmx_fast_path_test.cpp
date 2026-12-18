@@ -877,7 +877,7 @@ void TestConvertUnsigned() {
       const simde__m128i v = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(in));
       alignas(16) u32 got[4], legacy[4];
       simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got),
-                           simde_mm_castps_si128(Convert<f32, u32>(v)));
+                           simde_mm_castps_si128(Convert<f32, u32>(v, simde_mm_getcsr())));
       simde_mm_store_si128(reinterpret_cast<simde__m128i*>(legacy),
                            simde_mm_castps_si128(LegacyConvertUnsigned(v)));
       Check(std::memcmp(got, legacy, 16) == 0, "convert", "legacy oracle", case_no);
@@ -903,6 +903,37 @@ void TestConvertUnsigned() {
     }
   }
   simde_mm_setcsr(saved);
+}
+
+void TestFpscrCsrSync() {
+  const u32 saved = simde_mm_getcsr();
+  FPSCRRegister fpscr{};
+  fpscr.LoadFromHost();
+  Check(fpscr.csr == simde_mm_getcsr(), "fpscr", "LoadFromHost matches host", 0);
+  const u32 modes[] = {kRoundNearest, kRoundTowardZero, kRoundUp, kRoundDown};
+  int case_no = 1;
+  for (u32 mode : modes) {
+    fpscr.StoreToHost(mode);
+    Check((fpscr.csr & FPSCRRegister::kRoundMaskVal) ==
+              (simde_mm_getcsr() & FPSCRRegister::kRoundMaskVal),
+          "fpscr", "StoreToHost rounding matches host", case_no);
+    Check(fpscr.LoadFromHost() == mode, "fpscr", "LoadFromHost reads mode", case_no);
+    ++case_no;
+  }
+  fpscr.StoreToHost(kRoundNearest);
+  fpscr.SetFlushMode(true);
+  Check((fpscr.csr & FPSCRRegister::kFlushMask) ==
+            (simde_mm_getcsr() & FPSCRRegister::kFlushMask),
+        "fpscr", "SetFlushMode matches host", case_no);
+  fpscr.SetFlushMode(false);
+  const u32 up = (fpscr.csr & ~static_cast<u32>(FPSCRRegister::kRoundMaskVal)) |
+                 FPSCRRegister::Platform::kGuestToHost[kRoundUp];
+  fpscr.SetCSR(up);
+  Check(fpscr.csr == up, "fpscr", "SetCSR updates csr", case_no);
+  Check((simde_mm_getcsr() & FPSCRRegister::kRoundMaskVal) ==
+            (up & FPSCRRegister::kRoundMaskVal),
+        "fpscr", "SetCSR writes host", case_no);
+  FPSCRRegister::Platform::SetCSR(saved);
 }
 
 namespace pack_detail = rex::ppc::simd::detail;
@@ -1193,6 +1224,7 @@ int main() {
   TestVmsum4();
   TestStoreVectorLeft();
   TestConvertUnsigned();
+  TestFpscrCsrSync();
   TestPackD3D();
   TestConvertSaturate();
   if (failures != 0) {

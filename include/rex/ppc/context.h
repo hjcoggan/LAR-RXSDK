@@ -285,7 +285,10 @@ struct FPSCRRegister {
    *
    * @param value The MXCSR on x86 and the FPCR on ARM.
    */
-  void SetCSR(u32 value) noexcept { Platform::SetCSR(value); }
+  void SetCSR(u32 value) noexcept {
+    csr = value;
+    Platform::SetCSR(value);
+  }
 
   /** Restores the guest owned bits of csr from a saved word. */
   void RestoreGuestBits(u32 saved) noexcept {

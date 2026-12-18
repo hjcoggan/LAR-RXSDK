@@ -848,11 +848,12 @@ bool Build<PPC_INST_VCFUX>(BuilderContext& ctx) {
     ctx.Println(
         "simde_mm_mul_ps(rex::ppc::simd::Convert<f32, "
         "u32>(simde_mm_load_si128((simde__m128i*){}.u32)"
-        "), "
+        ", ctx.fpscr.csr), "
         "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x{:X})))));",
         ctx.V(ctx.insn.operands[1]), std::bit_cast<u32>(value));
   } else {
-    ctx.Println("rex::ppc::simd::Convert<f32, u32>(simde_mm_load_si128((simde__m128i*){}.u32)));",
+    ctx.Println("rex::ppc::simd::Convert<f32, u32>(simde_mm_load_si128((simde__m128i*){}.u32), "
+                "ctx.fpscr.csr));",
                 ctx.V(ctx.insn.operands[1]));
   }
   return true;

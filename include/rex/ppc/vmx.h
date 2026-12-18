@@ -165,13 +165,16 @@ inline simde__m128i Average<i32>(simde__m128i a, simde__m128i b) {
 
 /** Converts the lanes of a vector to another lane type. */
 template <typename To, typename From>
-VectorOf<To> Convert(VectorOf<From> src);
+VectorOf<To> Convert(VectorOf<From> src, u32 host_csr);
 
-/** Converts unsigned 32 bit integers to floats. */
+/**
+ * Converts unsigned 32 bit integers to floats using the rounding mode in host_csr.
+ * Host CSR rounding bits are kept equal to FPSCRRegister::csr by every MXCSR setter.
+ */
 template <>
-inline simde__m128 Convert<f32, u32>(simde__m128i src1) {
+inline simde__m128 Convert<f32, u32>(simde__m128i src1, u32 host_csr) {
 #if defined(__AVX512F__) && defined(__AVX512VL__)
-  if ((simde_mm_getcsr() & SIMDE_MM_ROUND_MASK) == SIMDE_MM_ROUND_NEAREST) {
+  if ((host_csr & SIMDE_MM_ROUND_MASK) == SIMDE_MM_ROUND_NEAREST) {
     using WordVector = u32 __attribute__((vector_size(16)));
     using FloatVector = f32 __attribute__((vector_size(16)));
     WordVector words;
