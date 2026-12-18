@@ -998,14 +998,14 @@ void TestConvertUnsigned() {
       ++case_no;
     };
     for (int i = 0; i < static_cast<int>(sizeof(edges) / sizeof(edges[0])); i += 4) {
-      u32 in[4];
+      alignas(16) u32 in[4];
       for (int lane = 0; lane < 4; ++lane) {
         in[lane] = edges[(i + lane) % (sizeof(edges) / sizeof(edges[0]))];
       }
       check(in);
     }
     for (int i = 0; i < 5000; ++i) {
-      u32 in[4];
+      alignas(16) u32 in[4];
       for (int lane = 0; lane < 4; ++lane) {
         const u64 r = (static_cast<u64>(NextRandom()) << 32) | NextRandom();
         in[lane] = static_cast<u32>(r);
@@ -1305,7 +1305,7 @@ void TestConvertSaturate() {
     ++case_no;
   };
   for (int i = 0; i < static_cast<int>(sizeof(edges) / sizeof(edges[0])); i += 4) {
-    float in[4];
+    alignas(16) float in[4];
     for (int lane = 0; lane < 4; ++lane) {
       in[lane] = std::bit_cast<float>(
           edges[(i + lane) % (sizeof(edges) / sizeof(edges[0]))]);
@@ -1313,13 +1313,13 @@ void TestConvertSaturate() {
     check(in);
   }
   for (int i = 0; i < 20000; ++i) {
-    float in[4];
+    alignas(16) float in[4];
     for (int lane = 0; lane < 4; ++lane) {
       in[lane] = std::bit_cast<float>(static_cast<u32>(NextRandom()));
     }
     check(in);
   }
-  const float const_in[4] = {5.0e9f, __builtin_inff(), __builtin_nanf(""), -1.0f};
+  alignas(16) const float const_in[4] = {5.0e9f, __builtin_inff(), __builtin_nanf(""), -1.0f};
   alignas(16) u32 const_out[4];
   simde_mm_store_si128(
       reinterpret_cast<simde__m128i*>(const_out),
