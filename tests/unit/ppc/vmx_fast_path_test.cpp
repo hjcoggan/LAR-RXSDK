@@ -905,6 +905,177 @@ void TestConvertUnsigned() {
   simde_mm_setcsr(saved);
 }
 
+namespace pack_detail = rex::ppc::simd::detail;
+
+template <u32 Type>
+u64 LegacyPackElements(const VRegister& source, u8& saturated) {
+  if constexpr (Type == 0) {
+    const auto bits = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(source.u32));
+    const auto offset = simde_mm_sub_epi32(bits, simde_mm_set1_epi32(0x40400000));
+    const auto negative = simde_mm_srai_epi32(bits, 31);
+    const auto below =
+        simde_mm_or_si128(negative, simde_mm_cmpgt_epi32(simde_mm_setzero_si128(), offset));
+    const auto above =
+        simde_mm_andnot_si128(below, simde_mm_cmpgt_epi32(offset, simde_mm_set1_epi32(255)));
+    const auto not_a_number = simde_mm_cmpgt_epi32(
+        simde_mm_and_si128(bits, simde_mm_set1_epi32(0x7FFFFFFF)),
+        simde_mm_set1_epi32(0x7F800000));
+    const auto outside = simde_mm_andnot_si128(not_a_number, simde_mm_or_si128(below, above));
+    saturated = simde_mm_movemask_epi8(outside) != 0 ? 1 : 0;
+    const auto clamped =
+        simde_mm_andnot_si128(simde_mm_or_si128(below, not_a_number),
+                              simde_mm_or_si128(simde_mm_and_si128(above, simde_mm_set1_epi32(255)),
+                                                simde_mm_andnot_si128(above, offset)));
+    const auto bytes = simde_mm_shuffle_epi8(
+        clamped, simde_mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 12, 8, 4));
+    return static_cast<u32>(simde_mm_cvtsi128_si32(bytes));
+  } else {
+    constexpr const pack_detail::PackLayout& kLayout = pack_detail::kPackLayouts[Type];
+    u64 packed = 0;
+    for (u32 i = 0; i < kLayout.count; ++i) {
+      const u32 bits = source.u32[3 - i];
+      const pack_detail::PackField& lane = kLayout.lanes[i];
+      const u64 field = kLayout.half
+                            ? pack_detail::PackHalf(bits)
+                            : pack_detail::PackInteger(bits, pack_detail::kPackD3DRanges[Type][i], lane,
+                                                  saturated);
+      packed |= field << lane.shift;
+    }
+    return packed;
+  }
+}
+
+template <u32 Type, u32 Mask, u32 Shift>
+void LegacyPackD3D(VRegister& dest, const VRegister& source, u8& saturated) {
+  saturated = 0;
+  const u64 packed = LegacyPackElements<Type>(source, saturated);
+  const u32 lo = static_cast<u32>(packed);
+  const u32 hi = static_cast<u32>(packed >> 32);
+  if constexpr (Mask == 3 && Shift == 3) {
+    dest.u32[0] = hi;
+  } else {
+    dest.u32[Shift] = lo;
+    if constexpr (Mask >= 2 && Shift < 3) dest.u32[Shift + 1] = hi;
+  }
+}
+
+u64 ScalarPackField(u32 bits, const pack_detail::PackField& lane,
+                    const pack_detail::PackRange& range,
+                    bool half, u8& saturated) {
+  if (half) {
+    const u32 sign = (bits >> 16) & 0x8000u;
+    const u32 magnitude = bits & 0x7FFFFFFFu;
+    if (magnitude > 0x477FE000u) return sign | 0x7FFFu;
+    const u32 exponent = magnitude >> 23;
+    if (exponent <= 0x70u) return sign;
+    return sign | (((exponent - 0x70u) << 10) + ((magnitude & 0x7FE000u) >> 13));
+  }
+  const u64 mask = (u64{1} << lane.width) - 1;
+  if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return lane.nan_field;
+  i64 k = (bits >> 31) != 0 ? -0x100000000LL : static_cast<i64>(bits) - 0x40400000LL;
+  if (range.checked) {
+    const i64 low = static_cast<i64>(range.low);
+    const i64 high = static_cast<i64>(range.high);
+    if (k < low || k > high) {
+      saturated = 1;
+      k = k < low ? low : high;
+    }
+  }
+  return static_cast<u64>(k) & mask;
+}
+
+template <u32 Type, u32 Mask, u32 Shift>
+void ScalarPackD3D(VRegister& dest, const VRegister& source, u8& saturated) {
+  saturated = 0;
+  constexpr const pack_detail::PackLayout& kLayout = pack_detail::kPackLayouts[Type];
+  u64 packed = 0;
+  for (u32 i = 0; i < kLayout.count; ++i) {
+    const pack_detail::PackField& lane = kLayout.lanes[i];
+    const u64 field =
+        ScalarPackField(source.u32[3 - i], lane, pack_detail::kPackD3DRanges[Type][i], kLayout.half,
+                        saturated);
+    packed |= field << lane.shift;
+  }
+  const u32 lo = static_cast<u32>(packed);
+  const u32 hi = static_cast<u32>(packed >> 32);
+  if constexpr (Mask == 3 && Shift == 3) {
+    dest.u32[0] = hi;
+  } else {
+    dest.u32[Shift] = lo;
+    if constexpr (Mask >= 2 && Shift < 3) dest.u32[Shift + 1] = hi;
+  }
+}
+
+template <u32 Type, u32 Mask, u32 Shift>
+void CheckPackCase(const VRegister& source, int& case_no) {
+  VRegister got, legacy, scalar;
+  for (int i = 0; i < 4; ++i) got.u32[i] = legacy.u32[i] = scalar.u32[i] = 0xCDCDCDCDu;
+  const u8 got_sat = PackD3D<Type, Mask, Shift>(got, source);
+  u8 legacy_sat = 0;
+  LegacyPackD3D<Type, Mask, Shift>(legacy, source, legacy_sat);
+  u8 scalar_sat = 0;
+  ScalarPackD3D<Type, Mask, Shift>(scalar, source, scalar_sat);
+  Check(got_sat == legacy_sat && std::memcmp(got.u32, legacy.u32, 16) == 0, "vpkd3d128",
+        "legacy oracle", case_no);
+  Check(got_sat == scalar_sat && std::memcmp(got.u32, scalar.u32, 16) == 0, "vpkd3d128",
+        "scalar oracle", case_no);
+  VRegister place_scalar = source;
+  u8 place_scalar_sat = 0;
+  ScalarPackD3D<Type, Mask, Shift>(place_scalar, source, place_scalar_sat);
+  VRegister in_place = source;
+  const u8 place_sat = PackD3D<Type, Mask, Shift>(in_place, in_place);
+  Check(place_sat == place_scalar_sat &&
+            std::memcmp(in_place.u32, place_scalar.u32, 16) == 0,
+        "vpkd3d128", "in place", case_no);
+  ++case_no;
+}
+
+template <u32 Type, u32 Mask, u32 Shift>
+void RunPackCombo(const VRegister (&inputs)[96], int& case_no) {
+  for (const VRegister& source : inputs) CheckPackCase<Type, Mask, Shift>(source, case_no);
+}
+template <u32 Type, u32 Mask>
+void RunPackMask(const VRegister (&inputs)[96], int& case_no) {
+  RunPackCombo<Type, Mask, 0>(inputs, case_no);
+  RunPackCombo<Type, Mask, 1>(inputs, case_no);
+  RunPackCombo<Type, Mask, 2>(inputs, case_no);
+  RunPackCombo<Type, Mask, 3>(inputs, case_no);
+}
+template <u32 Type>
+void RunPackType(const VRegister (&inputs)[96], int& case_no) {
+  RunPackMask<Type, 0>(inputs, case_no);
+  RunPackMask<Type, 1>(inputs, case_no);
+  RunPackMask<Type, 2>(inputs, case_no);
+  RunPackMask<Type, 3>(inputs, case_no);
+}
+
+void TestPackD3D() {
+  VRegister inputs[96]{};
+  const u32 edges[] = {0u, 0x40400000u, 0x40400001u, 0x403FFFFFu, 0x4040007Fu,
+                       0x404000FFu, 0x40400100u, 0x404001FFu, 0x40400200u,
+                       0x403FFF00u, 0x403F8001u, 0x40407FFFu, 0x4040FFF0u,
+                       0x403FC000u, 0x407FF000u, 0x40800000u, 0x3F800000u,
+                       0xC0400000u, 0xC2C80000u, 0x42C80000u, 0x7F800000u,
+                       0xFF800000u, 0x7FC00000u, 0x7F800001u, 0xFFFFFFFFu,
+                       0x7F7FFFFFu, 0x00000000u, 0x80000000u, 0x477FE000u,
+                       0x477FF000u, 0x38800000u, 0x38000000u, 0x0F800000u,
+                       0xDF800000u, 0x4E9A5A5Au};
+  for (int i = 0; i < 64; ++i) {
+    for (int lane = 0; lane < 4; ++lane) {
+      inputs[i].u32[lane] = edges[(i * 4 + lane) % (sizeof(edges) / sizeof(edges[0]))];
+    }
+  }
+  for (int i = 64; i < 96; ++i) inputs[i] = RandomRegister();
+  int case_no = 0;
+  RunPackType<0>(inputs, case_no);
+  RunPackType<1>(inputs, case_no);
+  RunPackType<2>(inputs, case_no);
+  RunPackType<3>(inputs, case_no);
+  RunPackType<4>(inputs, case_no);
+  RunPackType<5>(inputs, case_no);
+  RunPackType<6>(inputs, case_no);
+}
+
 }  // namespace
 
 int main() {
@@ -923,6 +1094,7 @@ int main() {
   TestVmsum4();
   TestStoreVectorLeft();
   TestConvertUnsigned();
+  TestPackD3D();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

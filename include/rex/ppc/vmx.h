@@ -1040,6 +1040,111 @@ inline u64 PackHalf(u32 bits) {
   return sign | (((exponent - 0x70u) << 10) + ((magnitude & 0x7FE000u) >> 13));
 }
 
+#if defined(__SSE4_1__)
+/** Per host lane clamp bounds, field mask, NaN field and saturation mask of a pack format. */
+template <u32 Type>
+struct PackHostLanes {
+  alignas(16) std::array<u32, 4> low;
+  alignas(16) std::array<u32, 4> high;
+  alignas(16) std::array<u32, 4> mask;
+  alignas(16) std::array<u32, 4> nan_field;
+  alignas(16) std::array<u32, 4> checked;
+};
+
+template <u32 Type>
+inline constexpr PackHostLanes<Type> kPackHostLanes = [] {
+  PackHostLanes<Type> data{};
+  constexpr const PackLayout& layout = kPackLayouts[Type];
+  for (u32 lane = 0; lane < 4; ++lane) {
+    const u32 element = 3 - lane;
+    data.low[lane] = 0x80000000u;
+    data.high[lane] = 0x7FFFFFFFu;
+    if (element < layout.count) {
+      const PackField& field = layout.lanes[element];
+      const PackRange& range = kPackD3DRanges[Type][element];
+      data.mask[lane] = (u32{1} << field.width) - 1;
+      data.nan_field[lane] = field.nan_field;
+      data.checked[lane] = range.checked ? 0xFFFFFFFFu : 0u;
+      if (range.checked) {
+        data.low[lane] = static_cast<u32>(static_cast<i32>(range.low));
+        data.high[lane] = static_cast<u32>(static_cast<i32>(range.high));
+      }
+    }
+  }
+  return data;
+}();
+
+/** Converts all four host lanes of an integer pack format to masked fields. */
+template <u32 Type>
+inline simde__m128i PackIntegerFields(simde__m128i bits, u8& saturated) {
+  constexpr const PackHostLanes<Type>& data = kPackHostLanes<Type>;
+  const auto abs_bits = simde_mm_and_si128(bits, simde_mm_set1_epi32(0x7FFFFFFF));
+  const auto nan = simde_mm_cmpgt_epi32(abs_bits, simde_mm_set1_epi32(0x7F800000));
+  const auto offset = simde_mm_sub_epi32(bits, simde_mm_set1_epi32(0x40400000));
+  const auto negative = simde_mm_srai_epi32(bits, 31);
+  const auto k = simde_mm_andnot_si128(negative, offset);
+  const auto load = [](const std::array<u32, 4>& values) {
+    return simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(values.data()));
+  };
+  const auto low = load(data.low);
+  const auto high = load(data.high);
+  const auto checked = load(data.checked);
+  const auto below = simde_mm_or_si128(simde_mm_cmpgt_epi32(low, k),
+                                       simde_mm_and_si128(negative, checked));
+  const auto above = simde_mm_cmpgt_epi32(k, high);
+  const auto outside = simde_mm_andnot_si128(nan, simde_mm_or_si128(below, above));
+  if (simde_mm_movemask_ps(simde_mm_castsi128_ps(outside)) != 0) saturated = 1;
+  auto clamped = simde_mm_blendv_epi8(k, low, below);
+  clamped = simde_mm_blendv_epi8(clamped, high, above);
+  clamped = simde_mm_blendv_epi8(clamped, load(data.nan_field), nan);
+  return simde_mm_and_si128(clamped, load(data.mask));
+}
+
+/** Converts all four host lanes of a half float pack format to half fields. */
+inline simde__m128i PackHalfFields(simde__m128i bits) {
+  const auto magnitude = simde_mm_and_si128(bits, simde_mm_set1_epi32(0x7FFFFFFF));
+  const auto sign =
+      simde_mm_and_si128(simde_mm_srli_epi32(bits, 16), simde_mm_set1_epi32(0x8000));
+  const auto normal = simde_mm_sub_epi32(simde_mm_srli_epi32(magnitude, 13),
+                                         simde_mm_set1_epi32(0x1C000));
+  auto result = simde_mm_or_si128(sign, normal);
+  const auto flush = simde_mm_cmpgt_epi32(simde_mm_set1_epi32(0x38800000), magnitude);
+  result = simde_mm_blendv_epi8(result, sign, flush);
+  const auto overflow = simde_mm_cmpgt_epi32(magnitude, simde_mm_set1_epi32(0x477FE000));
+  const auto nan_field = simde_mm_or_si128(sign, simde_mm_set1_epi32(0x7FFF));
+  return simde_mm_blendv_epi8(result, nan_field, overflow);
+}
+
+/** Packs the masked host lane fields into the 64 bit result of a pack format. */
+template <u32 Type>
+inline u64 AssemblePackFields(simde__m128i fields) {
+  if constexpr (Type == 1 || Type == 3) {
+    const auto words = simde_mm_packus_epi32(fields, fields);
+    return static_cast<u64>(
+        static_cast<u32>(simde_mm_cvtsi128_si32(simde_mm_srli_si128(words, 4))));
+  } else if constexpr (Type == 4 || Type == 5) {
+    const auto words = simde_mm_packus_epi32(fields, fields);
+    alignas(16) u64 halves[2];
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(halves), words);
+    return halves[0];
+  } else if constexpr (Type == 2) {
+    const auto reversed = simde_mm_shuffle_epi32(fields, 0x1B);
+    const auto shifted = simde_mm_mullo_epi32(
+        reversed, simde_mm_set_epi32(0x40000000, 0x00100000, 0x00000400, 0x00000001));
+    auto folded = simde_mm_or_si128(shifted, simde_mm_srli_si128(shifted, 8));
+    folded = simde_mm_or_si128(folded, simde_mm_srli_si128(folded, 4));
+    return static_cast<u64>(static_cast<u32>(simde_mm_cvtsi128_si32(folded)));
+  } else if constexpr (Type == 6) {
+    alignas(16) u32 lanes[4];
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(lanes), fields);
+    return static_cast<u64>(lanes[3]) | (static_cast<u64>(lanes[2]) << 20) |
+           (static_cast<u64>(lanes[1]) << 40) | (static_cast<u64>(lanes[0]) << 60);
+  } else {
+    return 0;
+  }
+}
+#endif
+
 /**
  * Packs the four elements of a vector into the 64 bit result of a pack format.
  *
@@ -1068,7 +1173,17 @@ inline u64 PackElements(const VRegister& source, u8& saturated) {
     const auto bytes = simde_mm_shuffle_epi8(
         clamped, simde_mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 12, 8, 4));
     return static_cast<u32>(simde_mm_cvtsi128_si32(bytes));
+  }
+#if defined(__SSE4_1__)
+  else if constexpr (Type == 3 || Type == 5) {
+    const auto bits = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(source.u32));
+    return AssemblePackFields<Type>(PackHalfFields(bits));
   } else {
+    const auto bits = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(source.u32));
+    return AssemblePackFields<Type>(PackIntegerFields<Type>(bits, saturated));
+  }
+#else
+  else {
     constexpr const detail::PackLayout& kLayout = detail::kPackLayouts[Type];
     u64 packed = 0;
     for (u32 i = 0; i < kLayout.count; ++i) {
@@ -1081,6 +1196,7 @@ inline u64 PackElements(const VRegister& source, u8& saturated) {
     }
     return packed;
   }
+#endif
 }
 
 }  // namespace detail
