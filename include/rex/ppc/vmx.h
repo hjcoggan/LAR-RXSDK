@@ -589,6 +589,35 @@ inline simde__m128i RotateLeftLanes<u32>(simde__m128i a, simde__m128i count) {
 #endif
 }
 
+/** Rotates 16 bit lanes left by per lane counts, masking each count to 4 bits (vrlh). */
+template <>
+inline simde__m128i RotateLeftLanes<u16>(simde__m128i a, simde__m128i count) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  alignas(16) u16 values[8];
+  alignas(16) u16 counts[8];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(values), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(counts), count);
+  for (int i = 0; i < 8; ++i) {
+    const unsigned c = counts[i] & 15;
+    values[i] = static_cast<u16>((values[i] << c) | (values[i] >> ((16 - c) & 15)));
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
+#elif defined(__SSSE3__)
+  const simde__m128i sh = simde_mm_and_si128(count, simde_mm_set1_epi16(0xF));
+  const simde__m128i idx = simde_mm_mullo_epi16(sh, simde_mm_set1_epi16(0x0101));
+  const simde__m128i lo = simde_mm_shuffle_epi8(
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleLow)), idx);
+  const simde__m128i hi = simde_mm_shuffle_epi8(
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleHigh)), idx);
+  const simde__m128i scale = simde_mm_blendv_epi8(lo, hi, simde_mm_set1_epi16(0xFF00));
+  return simde_mm_or_si128(simde_mm_mullo_epi16(a, scale), simde_mm_mulhi_epu16(a, scale));
+#else
+  const simde__m128i sh = simde_mm_and_si128(count, simde_mm_set1_epi16(0xF));
+  const simde__m128i rsh = simde_mm_sub_epi16(simde_mm_set1_epi16(16), sh);
+  return simde_mm_or_si128(ShiftLeftLanes<u16>(a, sh), ShiftRightLanes<u16>(a, rsh));
+#endif
+}
+
 /** Shifts 8 bit lanes left by per lane counts. */
 template <>
 inline simde__m128i ShiftLeftLanes<u8>(simde__m128i a, simde__m128i count) {

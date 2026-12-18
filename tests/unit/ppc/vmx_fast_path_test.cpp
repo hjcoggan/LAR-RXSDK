@@ -481,6 +481,48 @@ void TestShiftRightHalfwordsArithmetic() {
   }
 }
 
+VRegister LegacyRotateLeftHalfwords(const VRegister& a, const VRegister& b) {
+  const simde__m128i x = Load(a.u8), y = Load(b.u8);
+  const simde__m128i sh = simde_mm_and_si128(y, simde_mm_set1_epi16(0xF));
+  const simde__m128i rsh = simde_mm_sub_epi16(simde_mm_set1_epi16(16), sh);
+  alignas(16) VRegister d;
+  Store(d.u8, simde_mm_or_si128(LegacyShiftLeftLanesU16(x, sh),
+                                LegacyShiftRightLanesU16(x, rsh)));
+  return d;
+}
+
+VRegister ScalarRotateLeftHalfwords(const VRegister& a, const VRegister& b) {
+  VRegister d;
+  for (int i = 0; i < 8; ++i) d.u16[i] = std::rotl(a.u16[i], static_cast<int>(b.u16[i] & 15));
+  return d;
+}
+
+void TestRotateLeftHalfwords() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    alignas(16) VRegister got;
+    Store(got.u8, RotateLeftLanes<u16>(Load(a.u8), Load(b.u8)));
+    const VRegister legacy = LegacyRotateLeftHalfwords(a, b);
+    const VRegister scalar = ScalarRotateLeftHalfwords(a, b);
+    Check(std::memcmp(got.u8, legacy.u8, 16) == 0, "vrlh", "legacy oracle", case_no);
+    Check(std::memcmp(got.u8, scalar.u8, 16) == 0, "vrlh", "scalar oracle", case_no);
+    ++case_no;
+  };
+  for (int count = 0; count < 16; ++count) {
+    VRegister b;
+    for (int i = 0; i < 8; ++i) b.u16[i] = static_cast<u16>(count | ((i & 7) << 4));
+    for (int block = 0; block < 8192; ++block) {
+      VRegister a;
+      for (int i = 0; i < 8; ++i) a.u16[i] = static_cast<u16>(block * 8 + i);
+      check(a, b);
+    }
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -493,6 +535,7 @@ int main() {
   TestShiftLeftHalfwords();
   TestShiftRightHalfwords();
   TestShiftRightHalfwordsArithmetic();
+  TestRotateLeftHalfwords();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

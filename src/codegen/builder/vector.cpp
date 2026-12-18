@@ -996,19 +996,7 @@ bool Build<PPC_INST_VSRAH>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VRLH>(BuilderContext& ctx) {
-  auto v_d = ctx.V(ctx.insn.operands[0]);
-  auto v_a = ctx.V(ctx.insn.operands[1]);
-  auto v_b = ctx.V(ctx.insn.operands[2]);
-  ctx.Println("\t{{");
-  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", v_a);
-  ctx.Println("\t\tsimde__m128i sh = simde_mm_and_si128(");
-  ctx.Println("\t\t\tsimde_mm_load_si128((simde__m128i*){}.u8), simde_mm_set1_epi16(0xF));", v_b);
-  ctx.Println("\t\tsimde__m128i rsh = simde_mm_sub_epi16(simde_mm_set1_epi16(16), sh);");
-  ctx.Println("\t\tsimde__m128i result = simde_mm_or_si128(");
-  ctx.Println("\t\t\trex::ppc::simd::ShiftLeftLanes<u16>(a, sh),");
-  ctx.Println("\t\t\trex::ppc::simd::ShiftRightLanes<u16>(a, rsh));");
-  ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.u8, result);", v_d);
-  ctx.Println("\t}}");
+  ctx.EmitVecBinaryHelper("RotateLeftLanes<u16>");
   return true;
 }
 
