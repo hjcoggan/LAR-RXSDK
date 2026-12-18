@@ -55,6 +55,10 @@ PROGRAMS = [
     ("vmx_fast_path_test.cpp", "vmx_fast_path_test", []),
     ("vmx_store_ordering_test.cpp", "vmx_store_ordering_test", []),
 ]
+COMPILE_TIMEOUT_SECONDS = 300
+RUN_TIMEOUT_SECONDS = 300
+PROBE_COMPILE_TIMEOUT_SECONDS = 60
+PROBE_RUN_TIMEOUT_SECONDS = 30
 
 FEATURE_PROBE_SOURCE = r"""
 #include <cstdio>
@@ -184,12 +188,12 @@ def detect_host_features(clang: str, build: Path) -> set[str]:
     source.write_text(FEATURE_PROBE_SOURCE, encoding="utf-8", newline="\n")
     compiled = subprocess.run(
         [clang, "-std=c++23", "-O2", str(source), "-o", str(exe)],
-        capture_output=True, text=True, check=False, timeout=60,
+        capture_output=True, text=True, check=False, timeout=PROBE_COMPILE_TIMEOUT_SECONDS,
     )
     if compiled.returncode:
         raise SystemExit(f"CPU feature probe failed to compile:\n{compiled.stdout}{compiled.stderr}")
     probed = subprocess.run(
-        [str(exe)], capture_output=True, text=True, check=False, timeout=30,
+        [str(exe)], capture_output=True, text=True, check=False, timeout=PROBE_RUN_TIMEOUT_SECONDS,
     )
     if probed.returncode:
         raise SystemExit(f"CPU feature probe failed with exit {probed.returncode}:\n{probed.stdout}{probed.stderr}")
@@ -260,7 +264,16 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 exe = build / f"{stem}-{level_name}{suffix}"
                 command = [clang, *BASE_FLAGS, *level_flags, *include_flags, str(source), "-o", str(exe)]
-                compiled = subprocess.run(command, capture_output=True, text=True, check=False)
+                try:
+                    compiled = subprocess.run(
+                        command, capture_output=True, text=True, check=False,
+                        timeout=COMPILE_TIMEOUT_SECONDS,
+                    )
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL {stem} {level_name}: compile timed out after "
+                          f"{COMPILE_TIMEOUT_SECONDS}s", flush=True)
+                    failures += 1
+                    continue
                 if compiled.returncode:
                     print(f"FAIL {stem} {level_name}: compile failed", flush=True)
                     print(compiled.stdout + compiled.stderr, flush=True)
@@ -269,7 +282,16 @@ def main(argv: list[str] | None = None) -> int:
                 run_args = [*test_args]
                 if stem == "vmx_store_ordering_test":
                     run_args.append(args.ordering_seconds)
-                run = subprocess.run([str(exe), *run_args], capture_output=True, text=True, check=False)
+                try:
+                    run = subprocess.run(
+                        [str(exe), *run_args], capture_output=True, text=True, check=False,
+                        timeout=RUN_TIMEOUT_SECONDS,
+                    )
+                except subprocess.TimeoutExpired:
+                    print(f"FAIL {stem} {level_name}: run timed out after "
+                          f"{RUN_TIMEOUT_SECONDS}s", flush=True)
+                    failures += 1
+                    continue
                 output = (run.stdout + run.stderr).strip()
                 if run.returncode:
                     print(f"FAIL {stem} {level_name}: exit {run.returncode}", flush=True)
