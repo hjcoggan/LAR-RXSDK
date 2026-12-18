@@ -1167,14 +1167,15 @@ inline u64 PackElements(const VRegister& source, u8& saturated) {
     return static_cast<u32>(simde_mm_cvtsi128_si32(bytes));
   }
 #if defined(__SSE4_1__)
-  else if constexpr (Type == 3 || Type == 5) {
+  else if constexpr (Type != 1) {
     const auto bits = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(source.u32));
-    return AssemblePackFields<Type>(PackHalfFields(bits));
-  } else {
-    const auto bits = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(source.u32));
-    return AssemblePackFields<Type>(PackIntegerFields<Type>(bits, saturated));
+    if constexpr (Type == 3 || Type == 5) {
+      return AssemblePackFields<Type>(PackHalfFields(bits));
+    } else {
+      return AssemblePackFields<Type>(PackIntegerFields<Type>(bits, saturated));
+    }
   }
-#else
+#endif
   else {
     constexpr const detail::PackLayout& kLayout = detail::kPackLayouts[Type];
     u64 packed = 0;
@@ -1188,7 +1189,6 @@ inline u64 PackElements(const VRegister& source, u8& saturated) {
     }
     return packed;
   }
-#endif
 }
 
 }  // namespace detail
