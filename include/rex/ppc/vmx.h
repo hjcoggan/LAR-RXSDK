@@ -380,9 +380,37 @@ inline simde__m128i ShiftRightBytes(simde__m128i a, simde__m128i b) {
 template <typename T>
 simde__m128i ShiftLeftLanes(simde__m128i a, simde__m128i count);
 
+/** Byte tables of the 16 bit lane scale 1 << count for counts 0 to 15. */
+alignas(16) inline constexpr u8 kShiftLaneScaleLow[16] = {
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+alignas(16) inline constexpr u8 kShiftLaneScaleHigh[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+};
+
 /** Shifts 16 bit lanes left by per lane counts. */
 template <>
 inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  alignas(16) u16 values[8];
+  alignas(16) u16 counts[8];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(values), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(counts), count);
+  for (int i = 0; i < 8; ++i) {
+    values[i] = static_cast<u16>(static_cast<u32>(values[i]) << counts[i]);
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
+#elif defined(__SSSE3__)
+  const simde__m128i idx = simde_mm_mullo_epi16(count, simde_mm_set1_epi16(0x0101));
+  const simde__m128i lo = simde_mm_shuffle_epi8(
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleLow)), idx);
+  const simde__m128i hi = simde_mm_shuffle_epi8(
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleHigh)), idx);
+  const simde__m128i scale = simde_mm_blendv_epi8(lo, hi, simde_mm_set1_epi16(0xFF00));
+  return simde_mm_mullo_epi16(a, scale);
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -394,6 +422,7 @@ inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
   r_lo = simde_mm_and_si128(r_lo, mask16);
   r_hi = simde_mm_and_si128(r_hi, mask16);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 /**
