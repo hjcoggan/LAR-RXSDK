@@ -1186,6 +1186,23 @@ inline u64 PackElements(const VRegister& source, u8& saturated) {
   if constexpr (Type == 0) {
     const auto bits = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(source.u32));
     const auto offset = simde_mm_sub_epi32(bits, simde_mm_set1_epi32(0x40400000));
+#if defined(__SSE4_1__) && !defined(__AVX512F__)
+    const auto below =
+        simde_mm_cmpgt_epi32(simde_mm_setzero_si128(), simde_mm_or_si128(bits, offset));
+    const auto above = simde_mm_cmpgt_epi32(offset, simde_mm_set1_epi32(255));
+    const auto not_a_number = simde_mm_cmpgt_epi32(
+        simde_mm_and_si128(bits, simde_mm_set1_epi32(0x7FFFFFFF)),
+        simde_mm_set1_epi32(0x7F800000));
+    const auto outside =
+        simde_mm_andnot_si128(not_a_number, simde_mm_or_si128(below, above));
+    saturated = simde_mm_movemask_ps(simde_mm_castsi128_ps(outside)) != 0 ? 1 : 0;
+    const auto clamped =
+        simde_mm_min_epi32(simde_mm_andnot_si128(simde_mm_or_si128(below, not_a_number), offset),
+                           simde_mm_set1_epi32(255));
+    const auto bytes = simde_mm_shuffle_epi8(
+        clamped, simde_mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 12, 8, 4));
+    return static_cast<u32>(simde_mm_cvtsi128_si32(bytes));
+#else
     const auto negative = simde_mm_srai_epi32(bits, 31);
     const auto below =
         simde_mm_or_si128(negative, simde_mm_cmpgt_epi32(simde_mm_setzero_si128(), offset));
@@ -1202,6 +1219,7 @@ inline u64 PackElements(const VRegister& source, u8& saturated) {
     const auto bytes = simde_mm_shuffle_epi8(
         clamped, simde_mm_set_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 12, 8, 4));
     return static_cast<u32>(simde_mm_cvtsi128_si32(bytes));
+#endif
   }
 #if defined(__SSE4_1__)
   else if constexpr (Type != 1) {
