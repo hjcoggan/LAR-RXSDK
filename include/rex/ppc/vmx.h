@@ -15,12 +15,16 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <cstring>
 
 #include <type_traits>
 
+#if defined(__AVX2__)
+#include <simde/x86/avx512/rolv.h>
+#endif
 #if defined(__AVX512VBMI__) && defined(__AVX512VL__)
 #include <simde/x86/avx512/permutex2var.h>
 #endif
@@ -385,6 +389,27 @@ inline simde__m128i ShiftRightLanes<i16>(simde__m128i a, simde__m128i count) {
   simde__m128i r_lo = simde_mm_srav_epi32(a_lo, s_lo);
   simde__m128i r_hi = simde_mm_srav_epi32(a_hi, s_hi);
   return simde_mm_packs_epi32(r_lo, r_hi);
+}
+
+/** Rotates each lane left by the count in the same lane. */
+template <typename T>
+simde__m128i RotateLeftLanes(simde__m128i a, simde__m128i count);
+
+/** Rotates 32 bit lanes left by per lane counts, masking each count to 5 bits (vrlw). */
+template <>
+inline simde__m128i RotateLeftLanes<u32>(simde__m128i a, simde__m128i count) {
+#if defined(__AVX2__)
+  return simde_mm_rolv_epi32(a, count);
+#else
+  alignas(16) u32 lanes[4];
+  alignas(16) u32 shifts[4];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(lanes), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(shifts), count);
+  for (int i = 0; i < 4; ++i) {
+    lanes[i] = std::rotl(lanes[i], static_cast<int>(shifts[i] & 31));
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(lanes));
+#endif
 }
 
 /** Shifts 8 bit lanes left by per lane counts. */

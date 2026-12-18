@@ -4,6 +4,7 @@
 // as an oracle) and a scalar PowerPC reference. To join the Catch2 unit_tests target later, wrap
 // each Test* function in REX_TEST_CASE, replace Check with Catch's CHECK, drop main, and add this
 // file to the unit_tests sources in tests/unit/CMakeLists.txt.
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -119,11 +120,70 @@ void TestPermuteBytes() {
   }
 }
 
+VRegister LegacyRotateLeftWords(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 4; ++i) {
+    const u32 sh = vB.u32[i] & 0x1F;
+    vD.u32[i] = (vA.u32[i] << sh) | (sh ? (vA.u32[i] >> (32 - sh)) : 0);
+  }
+  return vD;
+}
+
+VRegister ScalarRotateLeftWords(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 4; ++i) vD.u32[i] = std::rotl(vA.u32[i], static_cast<int>(vB.u32[i] & 31));
+  return vD;
+}
+
+void TestRotateLeftWords() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    alignas(16) VRegister got;
+    Store(got.u8, RotateLeftLanes<u32>(Load(a.u8), Load(b.u8)));
+    const VRegister legacy = LegacyRotateLeftWords(a, b);
+    const VRegister scalar = ScalarRotateLeftWords(a, b);
+    Check(std::memcmp(got.u8, legacy.u8, 16) == 0, "vrlw", "legacy oracle", case_no);
+    Check(std::memcmp(got.u8, scalar.u8, 16) == 0, "vrlw", "scalar oracle", case_no);
+    ++case_no;
+  };
+  const u32 values[] = {0u,          1u,          0x80000000u, 0xffffffffu, 0x7fffffffu,
+                        0x12345678u, 0xfedcba98u, 0x000000ffu, 0x80000001u, 0xaaaaaaaau,
+                        0x55555555u, 0x01010101u};
+  for (u32 value : values) {
+    VRegister a;
+    for (int i = 0; i < 4; ++i) a.u32[i] = value ^ (static_cast<u32>(i) * 0x01020304u);
+    for (u32 c = 0; c < 32; ++c) {
+      VRegister b;
+      for (int i = 0; i < 4; ++i) b.u32[i] = c + (i == 3 ? 32 : 0);
+      check(a, b);
+    }
+    VRegister b;
+    b.u32[0] = 0;
+    b.u32[1] = 31;
+    b.u32[2] = 0xffffffffu;
+    b.u32[3] = 32;
+    check(a, b);
+  }
+  for (u32 start = 0; start < 32; ++start) {
+    VRegister a, b;
+    for (int i = 0; i < 4; ++i) {
+      a.u32[i] = static_cast<u32>(NextRandom());
+      b.u32[i] = start + static_cast<u32>(i);
+    }
+    check(a, b);
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+}
+
 }  // namespace
 
 int main() {
   std::printf("target path: %s\n", PathName());
   TestPermuteBytes();
+  TestRotateLeftWords();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

@@ -652,6 +652,17 @@ void BuilderContext::EmitVecVarShift(const char* function, const char* element_t
   Println("\t}}");
 }
 
+void BuilderContext::EmitVecBinaryHelper(const char* function) {
+  auto v_d = V(insn.operands[0]);
+  auto v_a = V(insn.operands[1]);
+  auto v_b = V(insn.operands[2]);
+  Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u8, rex::ppc::simd::{}("
+      "simde_mm_load_si128((simde__m128i*){}.u8), "
+      "simde_mm_load_si128((simde__m128i*){}.u8)));",
+      v_d, function, v_a, v_b);
+}
+
 void BuilderContext::EmitLoadDForm(const char* load_macro, const char* dest_type) {
   if (const auto held = FindStackWrite(AccessWidth(load_macro))) {
     Println("\t{}.{} = {}.u{};", R(insn.operands[0]), dest_type, *held,

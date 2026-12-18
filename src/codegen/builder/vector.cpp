@@ -1018,12 +1018,7 @@ bool Build<PPC_INST_VRLH>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VRLW>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 4; i++) {
-    ctx.Println("\t{{ u32 sh = {}.u32[{}] & 0x1F;", ctx.V(ctx.insn.operands[2]), i);
-    ctx.Println("\t{}.u32[{}] = ({}.u32[{}] << sh) | (sh ? ({}.u32[{}] >> (32 - sh)) : 0); }}",
-                ctx.V(ctx.insn.operands[0]), i, ctx.V(ctx.insn.operands[1]), i,
-                ctx.V(ctx.insn.operands[1]), i);
-  }
+  ctx.EmitVecBinaryHelper("RotateLeftLanes<u32>");
   return true;
 }
 

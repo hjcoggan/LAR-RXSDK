@@ -302,6 +302,14 @@ struct BuilderContext {
   void EmitVecVarShift(const char* function, const char* element_type, u32 mask_value);
 
   /**
+   * Emits a binary vector helper call `vD = rex::ppc::simd::{function}(vA, vB)` from operands 0
+   * to 2, without masking the count operand.
+   *
+   * @param function The rex::ppc::simd helper name ("RotateLeftLanes<u32>", ...)
+   */
+  void EmitVecBinaryHelper(const char* function);
+
+  /**
    * Holds the write of the current instruction as a forwardable stack slot.
    *
    * @return The local that holds the stored value, empty when the store is not a plain access
