@@ -28,7 +28,7 @@
 namespace {
 
 struct alignas(64) Slot {
-  rex::u8 data[64];
+  rex::u8 data[128];
 };
 
 constexpr rex::u32 kSlots = 4096;
@@ -59,7 +59,7 @@ long RunLitmus(double seconds, long* checks, Writer write, Checker check) {
       if (f == last || f < kSlots) continue;
       last = f;
       std::atomic_thread_fence(std::memory_order_acq_rel);  // lwsync
-      rex::u8 data[64];
+      rex::u8 data[128];
       std::memcpy(data, slots[f % kSlots].data, sizeof(data));
       ++seen;
       if (!check(data, f)) ++violations;
@@ -104,7 +104,7 @@ bool CheckRightWindow(const rex::u8* data, rex::u32 f) {
 }
 
 bool CheckPair(const rex::u8* data, rex::u32 f) {
-  return CheckLeft(data, f) && CheckRightWindow(data + 32, f);
+  return CheckLeft(data, f) && CheckRightWindow(data + 64, f);
 }
 
 }  // namespace
@@ -130,7 +130,7 @@ int main(int argc, char** argv) {
       CheckRightWindow);
   run("StoreVectorPair",
       [](rex::u8* data, rex::u32 f) {
-        rex::ppc::simd::StoreVectorPair(data, 0x10, data + 32, 0x2F,
+        rex::ppc::simd::StoreVectorPair(data, 0x10, data + 64, 0x2F,
                                         simde_mm_set1_epi32(static_cast<int>(f)));
       },
       CheckPair);
