@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
   if (kThreadSanitized) {
     // Plain stores, a non-atomic reader copy and fences only: this litmus races by design.
     std::printf("SKIP VMX store ordering under ThreadSanitizer\n");
-    return 0;
+    return 77;
   }
   const double seconds = argc > 1 ? std::atof(argv[1]) : 0.4;
   bool ok = true;

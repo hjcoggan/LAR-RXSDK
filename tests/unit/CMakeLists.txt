@@ -917,6 +917,7 @@ rexglue_link_host_allocator(vmx-store-ordering-test)
 set_target_properties(vmx-store-ordering-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY
                                                         $<TARGET_FILE_DIR:rexkernel>)
 add_test(NAME "unit.vmx_store_ordering_test" COMMAND $<TARGET_FILE:vmx-store-ordering-test>)
+set_tests_properties("unit.vmx_store_ordering_test" PROPERTIES SKIP_RETURN_CODE 77)
 
 include(Catch)
 set(_unit_test_spec "")
