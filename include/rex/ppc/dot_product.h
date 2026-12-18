@@ -82,7 +82,7 @@ __attribute__((noinline)) inline simde__m128 DotProductNonFinite(simde__m128 a, 
 template <int kImm8>
 __attribute__((always_inline)) inline simde__m128 DotProductChecked(simde__m128 a, simde__m128 b) {
   const simde__m128 r = simde_mm_dp_ps(a, b, kImm8);
-  const simde__m128i bits = simde_mm_castps_si128(r);
+  [[maybe_unused]] const simde__m128i bits = simde_mm_castps_si128(r);
 #if defined(__AVX512F__) && defined(__AVX512VL__)
   const simde__m128i doubled = simde_mm_add_epi32(bits, bits);
   const simde__mmask8 nonfinite = simde_mm_cmpge_epu32_mask(

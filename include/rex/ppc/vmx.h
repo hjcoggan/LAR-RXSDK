@@ -172,7 +172,7 @@ VectorOf<To> Convert(VectorOf<From> src, u32 host_csr);
  * Host CSR rounding bits are kept equal to FPSCRRegister::csr by every MXCSR setter.
  */
 template <>
-inline simde__m128 Convert<f32, u32>(simde__m128i src1, u32 host_csr) {
+inline simde__m128 Convert<f32, u32>(simde__m128i src1, [[maybe_unused]] u32 host_csr) {
 #if defined(__AVX512F__) && defined(__AVX512VL__)
   if ((host_csr & SIMDE_MM_ROUND_MASK) == SIMDE_MM_ROUND_NEAREST) {
     using WordVector = u32 __attribute__((vector_size(16)));
