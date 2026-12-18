@@ -794,10 +794,158 @@ namespace detail {
  * @return True when at least one lane differs.
  */
 inline bool AnyLaneDiffers(simde__m128i wrapped, simde__m128i saturated) {
+#if defined(__SSE4_1__)
+  const simde__m128i difference = simde_mm_xor_si128(wrapped, saturated);
+  return !simde_mm_testz_si128(difference, difference);
+#else
   return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(wrapped, saturated)) != 0xFFFF;
+#endif
 }
 
 }  // namespace detail
+
+/**
+ * Adds the lanes of two vectors with saturation and reports whether any lane clamped.
+ *
+ * @tparam T The element type: s8, u8, s16, u16, s32 or u32.
+ * @param a The first addend.
+ * @param b The second addend.
+ * @param saturated Set to 1 when any lane lies outside the range of T, otherwise 0.
+ * @return The saturated sum.
+ */
+template <typename T>
+simde__m128i SaturatingAdd(simde__m128i a, simde__m128i b, u8& saturated) noexcept;
+
+/** Saturating signed byte add (vaddsbs). */
+template <>
+inline simde__m128i SaturatingAdd<s8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_add_epi8(a, b);
+  const simde__m128i result = simde_mm_adds_epi8(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating unsigned byte add (vaddubs). */
+template <>
+inline simde__m128i SaturatingAdd<u8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_add_epi8(a, b);
+  const simde__m128i result = simde_mm_adds_epu8(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating signed halfword add (vaddshs). */
+template <>
+inline simde__m128i SaturatingAdd<s16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_add_epi16(a, b);
+  const simde__m128i result = simde_mm_adds_epi16(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating unsigned halfword add (vadduhs). */
+template <>
+inline simde__m128i SaturatingAdd<u16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_add_epi16(a, b);
+  const simde__m128i result = simde_mm_adds_epu16(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating signed word add (vaddsws). */
+template <>
+inline simde__m128i SaturatingAdd<s32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i sum = simde_mm_add_epi32(a, b);
+  const simde__m128i overflow =
+      simde_mm_and_si128(simde_mm_xor_si128(a, sum), simde_mm_xor_si128(b, sum));
+  const simde__m128i saturated_value =
+      simde_mm_xor_si128(simde_mm_srai_epi32(a, 31), simde_mm_set1_epi32(0x7FFFFFFF));
+  saturated = simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0 ? 1 : 0;
+  return simde_mm_castps_si128(simde_mm_blendv_ps(
+      simde_mm_castsi128_ps(sum), simde_mm_castsi128_ps(saturated_value),
+      simde_mm_castsi128_ps(overflow)));
+}
+
+/** Saturating unsigned word add (vadduws). */
+template <>
+inline simde__m128i SaturatingAdd<u32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_add_epi32(a, b);
+  const simde__m128i result =
+      simde_mm_add_epi32(a, simde_mm_min_epu32(simde_mm_xor_si128(a, simde_mm_cmpeq_epi32(a, a)), b));
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/**
+ * Subtracts the lanes of two vectors with saturation and reports whether any lane clamped.
+ *
+ * @tparam T The element type: s8, u8, s16, u16, s32 or u32.
+ * @param a The minuend.
+ * @param b The subtrahend.
+ * @param saturated Set to 1 when any lane lies outside the range of T, otherwise 0.
+ * @return The saturated difference.
+ */
+template <typename T>
+simde__m128i SaturatingSub(simde__m128i a, simde__m128i b, u8& saturated) noexcept;
+
+/** Saturating signed byte subtract (vsubsbs). */
+template <>
+inline simde__m128i SaturatingSub<s8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_sub_epi8(a, b);
+  const simde__m128i result = simde_mm_subs_epi8(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating unsigned byte subtract (vsububs). */
+template <>
+inline simde__m128i SaturatingSub<u8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_sub_epi8(a, b);
+  const simde__m128i result = simde_mm_subs_epu8(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating signed halfword subtract (vsubshs). */
+template <>
+inline simde__m128i SaturatingSub<s16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_sub_epi16(a, b);
+  const simde__m128i result = simde_mm_subs_epi16(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating unsigned halfword subtract (vsubuhs). */
+template <>
+inline simde__m128i SaturatingSub<u16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_sub_epi16(a, b);
+  const simde__m128i result = simde_mm_subs_epu16(a, b);
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
+
+/** Saturating signed word subtract (vsubsws). */
+template <>
+inline simde__m128i SaturatingSub<s32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i difference = simde_mm_sub_epi32(a, b);
+  const simde__m128i overflow =
+      simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, difference));
+  const simde__m128i saturated_value =
+      simde_mm_xor_si128(simde_mm_srai_epi32(a, 31), simde_mm_set1_epi32(0x7FFFFFFF));
+  saturated = simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0 ? 1 : 0;
+  return simde_mm_castps_si128(simde_mm_blendv_ps(
+      simde_mm_castsi128_ps(difference), simde_mm_castsi128_ps(saturated_value),
+      simde_mm_castsi128_ps(overflow)));
+}
+
+/** Saturating unsigned word subtract (vsubuws). */
+template <>
+inline simde__m128i SaturatingSub<u32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+  const simde__m128i wrapped = simde_mm_sub_epi32(a, b);
+  const simde__m128i result = simde_mm_sub_epi32(a, simde_mm_min_epu32(a, b));
+  saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
+  return result;
+}
 
 /**
  * Reports whether a saturating vector add clamps any lane.

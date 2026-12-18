@@ -11,6 +11,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <limits>
+#include <type_traits>
 
 #include <rex/ppc/context.h>
 #include <rex/ppc/vmx.h>
@@ -1317,6 +1319,137 @@ void TestConvertSaturate() {
   Check(std::memcmp(const_out, expected, 16) == 0, "vctuxs", "constant fold", case_no);
 }
 
+template <typename T>
+void CheckSaturatingAdd(const VRegister& va, const VRegister& vb, int& case_no) {
+  constexpr int kLanes = 16 / sizeof(T);
+  alignas(16) T a[kLanes], b[kLanes], got[kLanes], want[kLanes];
+  std::memcpy(a, va.u8, 16);
+  std::memcpy(b, vb.u8, 16);
+  const simde__m128i vi_a = Load(va.u8);
+  const simde__m128i vi_b = Load(vb.u8);
+  u8 sat = 0;
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got), SaturatingAdd<T>(vi_a, vi_b, sat));
+  bool want_sat = false;
+  for (int i = 0; i < kLanes; ++i) {
+    if constexpr (std::is_signed_v<T>) {
+      const i64 sum = static_cast<i64>(a[i]) + static_cast<i64>(b[i]);
+      constexpr i64 low = std::numeric_limits<T>::min();
+      constexpr i64 high = std::numeric_limits<T>::max();
+      if (sum < low) {
+        want[i] = static_cast<T>(low);
+        want_sat = true;
+      } else if (sum > high) {
+        want[i] = static_cast<T>(high);
+        want_sat = true;
+      } else {
+        want[i] = static_cast<T>(sum);
+      }
+    } else {
+      const u64 sum = static_cast<u64>(a[i]) + static_cast<u64>(b[i]);
+      constexpr u64 high = std::numeric_limits<T>::max();
+      if (sum > high) {
+        want[i] = static_cast<T>(high);
+        want_sat = true;
+      } else {
+        want[i] = static_cast<T>(sum);
+      }
+    }
+  }
+  constexpr u32 kBits = sizeof(T) * 8;
+  const bool legacy_sat =
+      IsAddSaturating<kBits, std::is_signed_v<T>>(vi_a, vi_b);
+  Check(std::memcmp(got, want, 16) == 0, "vadds", "scalar oracle", case_no);
+  Check(sat == want_sat, "vadds", "saturation flag", case_no);
+  Check(sat == legacy_sat, "vadds", "legacy flag", case_no);
+}
+
+template <typename T>
+void CheckSaturatingSub(const VRegister& va, const VRegister& vb, int& case_no) {
+  constexpr int kLanes = 16 / sizeof(T);
+  alignas(16) T a[kLanes], b[kLanes], got[kLanes], want[kLanes];
+  std::memcpy(a, va.u8, 16);
+  std::memcpy(b, vb.u8, 16);
+  const simde__m128i vi_a = Load(va.u8);
+  const simde__m128i vi_b = Load(vb.u8);
+  u8 sat = 0;
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got), SaturatingSub<T>(vi_a, vi_b, sat));
+  bool want_sat = false;
+  for (int i = 0; i < kLanes; ++i) {
+    if constexpr (std::is_signed_v<T>) {
+      const i64 difference = static_cast<i64>(a[i]) - static_cast<i64>(b[i]);
+      constexpr i64 low = std::numeric_limits<T>::min();
+      constexpr i64 high = std::numeric_limits<T>::max();
+      if (difference < low) {
+        want[i] = static_cast<T>(low);
+        want_sat = true;
+      } else if (difference > high) {
+        want[i] = static_cast<T>(high);
+        want_sat = true;
+      } else {
+        want[i] = static_cast<T>(difference);
+      }
+    } else {
+      const u64 difference =
+          static_cast<u64>(a[i]) - static_cast<u64>(b[i]);
+      if (a[i] < b[i]) {
+        want[i] = 0;
+        want_sat = true;
+      } else {
+        want[i] = static_cast<T>(difference);
+      }
+    }
+  }
+  constexpr u32 kBits = sizeof(T) * 8;
+  const bool legacy_sat =
+      IsSubSaturating<kBits, std::is_signed_v<T>>(vi_a, vi_b);
+  Check(std::memcmp(got, want, 16) == 0, "vsubs", "scalar oracle", case_no);
+  Check(sat == want_sat, "vsubs", "saturation flag", case_no);
+  Check(sat == legacy_sat, "vsubs", "legacy flag", case_no);
+}
+
+void TestSaturatingAddSub() {
+  int case_no = 0;
+  const VRegister edges[] = {
+      {},
+      {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+      {{0, 0, 1, 127, 128, 129, 255, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000,
+        0xFFFFFFFF, 0x100, 0xFEFF, 0x7F80}},
+  };
+  for (const VRegister& va : edges) {
+    for (const VRegister& vb : edges) {
+      CheckSaturatingAdd<s8>(va, vb, case_no);
+      CheckSaturatingAdd<u8>(va, vb, case_no);
+      CheckSaturatingAdd<s16>(va, vb, case_no);
+      CheckSaturatingAdd<u16>(va, vb, case_no);
+      CheckSaturatingAdd<s32>(va, vb, case_no);
+      CheckSaturatingAdd<u32>(va, vb, case_no);
+      CheckSaturatingSub<s8>(va, vb, case_no);
+      CheckSaturatingSub<u8>(va, vb, case_no);
+      CheckSaturatingSub<s16>(va, vb, case_no);
+      CheckSaturatingSub<u16>(va, vb, case_no);
+      CheckSaturatingSub<s32>(va, vb, case_no);
+      CheckSaturatingSub<u32>(va, vb, case_no);
+    }
+  }
+  for (int i = 0; i < 5000; ++i) {
+    const VRegister va = RandomRegister();
+    const VRegister vb = RandomRegister();
+    CheckSaturatingAdd<s8>(va, vb, case_no);
+    CheckSaturatingAdd<u8>(va, vb, case_no);
+    CheckSaturatingAdd<s16>(va, vb, case_no);
+    CheckSaturatingAdd<u16>(va, vb, case_no);
+    CheckSaturatingAdd<s32>(va, vb, case_no);
+    CheckSaturatingAdd<u32>(va, vb, case_no);
+    CheckSaturatingSub<s8>(va, vb, case_no);
+    CheckSaturatingSub<u8>(va, vb, case_no);
+    CheckSaturatingSub<s16>(va, vb, case_no);
+    CheckSaturatingSub<u16>(va, vb, case_no);
+    CheckSaturatingSub<s32>(va, vb, case_no);
+    CheckSaturatingSub<u32>(va, vb, case_no);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1340,6 +1473,7 @@ int main() {
   TestFpscrCsrSync();
   TestPackD3D();
   TestConvertSaturate();
+  TestSaturatingAddSub();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

@@ -42,6 +42,29 @@ void EmitSaturation(BuilderContext& ctx, std::string_view function) {
       function, ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
 }
 
+/**
+ * Emits a saturating binary helper that returns the result and updates VSCR through an out flag.
+ *
+ * @param function The rex::ppc::simd helper name.
+ * @param element_type The element type name, such as s16 or u32.
+ */
+void EmitSaturatingBinary(BuilderContext& ctx, const char* function, const char* element_type) {
+  const auto v_d = ctx.V(ctx.insn.operands[0]);
+  const auto v_a = ctx.V(ctx.insn.operands[1]);
+  const auto v_b = ctx.V(ctx.insn.operands[2]);
+  ctx.Println("\t{{");
+  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.{});", v_a,
+              element_type);
+  ctx.Println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.{});", v_b,
+              element_type);
+  ctx.Println("\t\tu8 saturated = 0;");
+  ctx.Println("\t\tsimde__m128i result = rex::ppc::simd::{}<{}>(a, b, saturated);", function,
+              element_type);
+  ctx.Println("\t\tctx.vscr.sat |= saturated;");
+  ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.{}, result);", v_d, element_type);
+  ctx.Println("\t}}");
+}
+
 }  // namespace
 
 template <>
@@ -255,47 +278,19 @@ bool Build<PPC_INST_VRFIZ>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VADDSBS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsAddSaturating<8, true>");
-  ctx.EmitVecIntBinary("adds_epi8", "s8");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "s8");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VADDSHS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsAddSaturating<16, true>");
-  ctx.EmitVecIntBinary("adds_epi16", "s16");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "s16");
   return true;
 }
 
-/**
- * Builds vaddsws. No SSE intrinsic saturates 32 bit signed adds, so overflow is detected through
- * the MSB of (a ^ sum) & (b ^ sum) and blended with (a >> 31) ^ 0x7FFFFFFF.
- */
 template <>
 bool Build<PPC_INST_VADDSWS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsAddSaturating<32, true>");
-  auto v_d = ctx.V(ctx.insn.operands[0]);
-  auto v_a = ctx.V(ctx.insn.operands[1]);
-  auto v_b = ctx.V(ctx.insn.operands[2]);
-
-  ctx.Println("\t{{");
-  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", v_a);
-  ctx.Println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.u8);", v_b);
-  ctx.Println("\t\tsimde__m128i sum = simde_mm_add_epi32(a, b);");
-  ctx.Println(
-      "\t\tsimde__m128i overflow = simde_mm_and_si128(simde_mm_xor_si128(a, sum), "
-      "simde_mm_xor_si128(b, sum));");
-  ctx.Println(
-      "\t\tsimde__m128i sat_val = simde_mm_xor_si128(simde_mm_srai_epi32(a, 31), "
-      "simde_mm_set1_epi32(0x7FFFFFFF));");
-  ctx.Println(
-      "\t\tsimde_mm_store_si128((simde__m128i*){}.u8, "
-      "simde_mm_castps_si128(simde_mm_blendv_ps("
-      "simde_mm_castsi128_ps(sum), "
-      "simde_mm_castsi128_ps(sat_val), "
-      "simde_mm_castsi128_ps(overflow))));",
-      v_d);
-  ctx.Println("\t}}");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "s32");
   return true;
 }
 
@@ -307,8 +302,7 @@ bool Build<PPC_INST_VADDUBM>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VADDUBS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsAddSaturating<8, false>");
-  ctx.EmitVecIntBinary("adds_epu8", "u8");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "u8");
   return true;
 }
 
@@ -326,31 +320,19 @@ bool Build<PPC_INST_VADDUWM>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VADDUWS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsAddSaturating<32, false>");
-  ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
-      "rex::ppc::simd::AddSaturate<u32>(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_load_si128((simde__m128i*){}.u32)));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "u32");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VADDUHS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsAddSaturating<16, false>");
-  ctx.EmitVecIntBinary("adds_epu16", "u16");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "u16");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSUBSWS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsSubSaturating<32, true>");
-  for (size_t i = 0; i < 4; i++) {
-    ctx.Println("\t{}.s64 = i64({}.s32[{}]) - i64({}.s32[{}]);", ctx.Temp(),
-                ctx.V(ctx.insn.operands[1]), i, ctx.V(ctx.insn.operands[2]), i);
-    ctx.Println("\t{}.s32[{}] = {}.s64 > INT_MAX ? INT_MAX : {}.s64 < INT_MIN ? INT_MIN : {}.s64;",
-                ctx.V(ctx.insn.operands[0]), i, ctx.Temp(), ctx.Temp(), ctx.Temp());
-  }
+  EmitSaturatingBinary(ctx, "SaturatingSub", "s32");
   return true;
 }
 
@@ -362,28 +344,19 @@ bool Build<PPC_INST_VSUBUBM>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSUBUBS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsSubSaturating<8, false>");
-  ctx.EmitVecIntBinary("subs_epu8", "u8");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "u8");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSUBUWS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsSubSaturating<32, false>");
-  ctx.Println(
-      "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
-      "simde_mm_sub_epi32(simde_mm_load_si128((simde__m128i*) {}.u32), "
-      "simde_mm_min_epu32(simde_mm_load_si128((simde__m128i*){}.u32), "
-      "simde_mm_load_si128((simde__m128i*){}.u32))));",
-      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[1]),
-      ctx.V(ctx.insn.operands[2]));
+  EmitSaturatingBinary(ctx, "SaturatingSub", "u32");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VSUBUHS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsSubSaturating<16, false>");
-  ctx.EmitVecIntBinary("subs_epu16", "u16");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "u16");
   return true;
 }
 
@@ -461,8 +434,7 @@ bool Build<PPC_INST_VMINUW>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSUBSBS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsSubSaturating<8, true>");
-  ctx.EmitVecIntBinary("subs_epi8", "s8");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "s8");
   return true;
 }
 
@@ -480,8 +452,7 @@ bool Build<PPC_INST_VMINUB>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSUBSHS>(BuilderContext& ctx) {
-  EmitSaturation(ctx, "IsSubSaturating<16, true>");
-  ctx.EmitVecIntBinary("subs_epi16", "s16");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "s16");
   return true;
 }
 
