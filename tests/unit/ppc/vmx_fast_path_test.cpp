@@ -5,6 +5,7 @@
 // each Test* function in REX_TEST_CASE, replace Check with Catch's CHECK, drop main, and add this
 // file to the unit_tests sources in tests/unit/CMakeLists.txt.
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -583,6 +584,125 @@ void TestShiftLeftByteLanes() {
   }
 }
 
+template <int kImm8>
+simde__m128 LegacyVmsum(simde__m128 a, simde__m128 b) {
+  const simde__m128 r = simde_mm_dp_ps(a, b, kImm8);
+  const simde__m128i exponent_mask = simde_mm_set1_epi32(0x7F800000);
+  const simde__m128i exponent = simde_mm_and_si128(simde_mm_castps_si128(r), exponent_mask);
+  if (simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(exponent, exponent_mask)) != 0)
+    return rex::ppc::detail::DotProductNonFinite(a, b, r, kImm8);
+  return r;
+}
+
+bool IsFiniteBits(u32 bits) {
+  return (bits & 0x7F800000u) != 0x7F800000u;
+}
+
+bool AllIncludedFinite(const VRegister& a, const VRegister& b, bool four) {
+  for (int lane = four ? 0 : 1; lane < 4; ++lane) {
+    if (!IsFiniteBits(a.u32[lane]) || !IsFiniteBits(b.u32[lane])) return false;
+  }
+  return true;
+}
+
+bool AllSmallExactInts(const VRegister& a, const VRegister& b, bool four) {
+  for (int lane = four ? 0 : 1; lane < 4; ++lane) {
+    const float av = std::bit_cast<float>(a.u32[lane]);
+    const float bv = std::bit_cast<float>(b.u32[lane]);
+    if (std::trunc(av) != av || std::fabs(av) > 1024.0f) return false;
+    if (std::trunc(bv) != bv || std::fabs(bv) > 1024.0f) return false;
+  }
+  return true;
+}
+
+u32 ScalarVmsumFiniteBits(const VRegister& a, const VRegister& b, bool four) {
+  double products[4] = {};
+  for (int lane = four ? 0 : 1; lane < 4; ++lane) {
+    products[lane] = static_cast<double>(std::bit_cast<float>(a.u32[lane])) *
+                     static_cast<double>(std::bit_cast<float>(b.u32[lane]));
+  }
+  const float sum = static_cast<float>((products[1] + products[3]) +
+                                       (products[0] + products[2]));
+  u32 bits = std::bit_cast<u32>(sum);
+  if (!IsFiniteBits(bits)) bits = 0x7FC00000u;
+  return bits;
+}
+
+void CheckVmsum(const char* op, int case_no, const VRegister& a, const VRegister& b,
+                simde__m128 got, simde__m128 legacy, bool four) {
+  alignas(16) VRegister got_reg, legacy_reg;
+  Store(got_reg.u8, simde_mm_castps_si128(got));
+  Store(legacy_reg.u8, simde_mm_castps_si128(legacy));
+  Check(std::memcmp(got_reg.u8, legacy_reg.u8, 16) == 0, op, "legacy oracle", case_no);
+  const bool legacy_nonfinite = !IsFiniteBits(legacy_reg.u32[0]);
+  if (AllIncludedFinite(a, b, four) &&
+      (legacy_nonfinite || AllSmallExactInts(a, b, four))) {
+    const u32 want = ScalarVmsumFiniteBits(a, b, four);
+    const u32 want_bits[4] = {want, want, want, want};
+    Check(std::memcmp(got_reg.u32, want_bits, 16) == 0, op, "scalar oracle", case_no);
+  }
+}
+
+void TestVmsum3() {
+  constexpr u32 kQNaN = 0x7FC00000u;
+  constexpr u32 kPlusInf = 0x7F800000u;
+  constexpr u32 kMinusInf = 0xFF800000u;
+  constexpr u32 kMaxFloat = 0x7F7FFFFFu;
+  constexpr u32 kMinusMax = 0xFF7FFFFFu;
+  constexpr u32 kOne = 0x3F800000u;
+  constexpr u32 kTwo = 0x40000000u;
+  const u32 edges[] = {0u, 0x80000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u,
+                       kOne, 0xBF800000u, kTwo, kMaxFloat, kMinusMax, kPlusInf,
+                       kMinusInf, kQNaN, 0x7FC12345u, 0x7FC00001u, 0x7F800001u,
+                       0xFFC00001u, 0x5F800000u, 0x5F000000u, 0x4F000000u};
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    const simde__m128 ax = simde_mm_castsi128_ps(Load(a.u8));
+    const simde__m128 bx = simde_mm_castsi128_ps(Load(b.u8));
+    const simde__m128 got = Vmsum3fp128(ax, bx);
+    const simde__m128 legacy = LegacyVmsum<0xEF>(ax, bx);
+    CheckVmsum("vmsum3", case_no, a, b, got, legacy, false);
+    ++case_no;
+  };
+  auto splat = [](u32 value) {
+    VRegister r;
+    for (int i = 0; i < 4; ++i) r.u32[i] = value;
+    return r;
+  };
+  for (u32 x : edges) {
+    for (u32 y : edges) check(splat(x), splat(y));
+  }
+  // Mixed edge lanes and the overflow issue 491 case.
+  for (int i = 0; i < 512; ++i) {
+    VRegister a, b;
+    for (int lane = 0; lane < 4; ++lane) {
+      a.u32[lane] = edges[(NextRandom() + lane * 7 + i) % (sizeof(edges) / sizeof(edges[0]))];
+      b.u32[lane] = edges[(NextRandom() + lane * 5 + i) % (sizeof(edges) / sizeof(edges[0]))];
+    }
+    check(a, b);
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+  for (int i = 0; i < 5000; ++i) {
+    VRegister a, b;
+    for (int lane = 0; lane < 4; ++lane) {
+      a.u32[lane] = std::bit_cast<u32>(static_cast<float>(static_cast<int>(NextRandom() % 33) - 16));
+      b.u32[lane] = std::bit_cast<u32>(static_cast<float>(static_cast<int>(NextRandom() % 33) - 16));
+    }
+    check(a, b);
+  }
+  VRegister v;
+  v.u32[0] = 0;
+  v.u32[1] = v.u32[2] = v.u32[3] = kMinusMax;
+  const simde__m128 ax = simde_mm_castsi128_ps(Load(v.u8));
+  alignas(16) VRegister got;
+  Store(got.u8, simde_mm_castps_si128(Vmsum3fp128(ax, ax)));
+  const u32 qnan[4] = {kQNaN, kQNaN, kQNaN, kQNaN};
+  Check(std::memcmp(got.u32, qnan, 16) == 0, "vmsum3", "overflow QNaN", case_no);
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +717,7 @@ int main() {
   TestShiftRightHalfwordsArithmetic();
   TestRotateLeftHalfwords();
   TestShiftLeftByteLanes();
+  TestVmsum3();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

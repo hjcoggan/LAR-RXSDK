@@ -29,6 +29,9 @@
 #include <simde/x86/sse.h>
 #include <simde/x86/sse2.h>
 #include <simde/x86/sse4.1.h>
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+#include <simde/x86/avx512/cmpge.h>
+#endif
 
 namespace rex::ppc {
 
@@ -87,13 +90,37 @@ __attribute__((always_inline)) inline simde__m128 DotProduct(simde__m128 a, simd
   return r;
 }
 
+template <int kImm8>
+__attribute__((always_inline)) inline simde__m128 DotProductChecked(simde__m128 a, simde__m128 b) {
+  const simde__m128 r = simde_mm_dp_ps(a, b, kImm8);
+  const simde__m128i bits = simde_mm_castps_si128(r);
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+  const simde__m128i doubled = simde_mm_add_epi32(bits, bits);
+  const simde__mmask8 nonfinite = simde_mm_cmpge_epu32_mask(
+      doubled, simde_mm_set1_epi32(static_cast<int>(0xFF000000u)));
+  if (nonfinite != 0) [[unlikely]] return DotProductNonFinite(a, b, r, kImm8);
+#elif defined(__SSE4_1__) && !defined(__AVX2__)
+  const simde__m128 inf =
+      simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<int>(kFloatExponentMask)));
+  const simde__m128 exponent = simde_mm_and_ps(r, inf);
+  if (simde_mm_movemask_ps(simde_mm_cmpeq_ps(exponent, inf)) != 0) [[unlikely]]
+    return DotProductNonFinite(a, b, r, kImm8);
+#else
+  const simde__m128i exponent_mask = simde_mm_set1_epi32(static_cast<int>(kFloatExponentMask));
+  const simde__m128i exponent = simde_mm_and_si128(bits, exponent_mask);
+  if (simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(exponent, exponent_mask)) != 0) [[unlikely]]
+    return DotProductNonFinite(a, b, r, kImm8);
+#endif
+  return r;
+}
+
 }  // namespace detail
 
 /// vmsum3fp128: the dot product of the guest's first three elements (host lanes 3, 2, 1), in all
 /// four lanes.
 [[nodiscard]] __attribute__((always_inline)) inline simde__m128 Vmsum3fp128(
     simde__m128 a, simde__m128 b) noexcept {
-  return detail::DotProduct<0xEF>(a, b);
+  return detail::DotProductChecked<0xEF>(a, b);
 }
 
 /// vmsum4fp128: the dot product of all four elements, in all four lanes.
