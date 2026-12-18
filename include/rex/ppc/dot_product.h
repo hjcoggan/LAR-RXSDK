@@ -79,17 +79,6 @@ __attribute__((noinline)) inline simde__m128 DotProductNonFinite(simde__m128 a, 
   return simde_mm_castsi128_ps(simde_mm_loadu_si128(reinterpret_cast<const simde__m128i*>(out)));
 }
 
-// simde_mm_dp_ps(a, b, kImm8), with the overflow rule in the file comment.
-template <int kImm8>
-__attribute__((always_inline)) inline simde__m128 DotProduct(simde__m128 a, simde__m128 b) {
-  const simde__m128 r = simde_mm_dp_ps(a, b, kImm8);
-  const simde__m128i exponent_mask = simde_mm_set1_epi32(static_cast<int>(kFloatExponentMask));
-  const simde__m128i exponent = simde_mm_and_si128(simde_mm_castps_si128(r), exponent_mask);
-  if (simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(exponent, exponent_mask)) != 0) [[unlikely]]
-    return DotProductNonFinite(a, b, r, kImm8);
-  return r;
-}
-
 template <int kImm8>
 __attribute__((always_inline)) inline simde__m128 DotProductChecked(simde__m128 a, simde__m128 b) {
   const simde__m128 r = simde_mm_dp_ps(a, b, kImm8);
@@ -126,7 +115,7 @@ __attribute__((always_inline)) inline simde__m128 DotProductChecked(simde__m128 
 /// vmsum4fp128: the dot product of all four elements, in all four lanes.
 [[nodiscard]] __attribute__((always_inline)) inline simde__m128 Vmsum4fp128(
     simde__m128 a, simde__m128 b) noexcept {
-  return detail::DotProduct<0xFF>(a, b);
+  return detail::DotProductChecked<0xFF>(a, b);
 }
 
 }  // namespace rex::ppc

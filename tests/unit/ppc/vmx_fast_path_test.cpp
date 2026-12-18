@@ -703,6 +703,68 @@ void TestVmsum3() {
   Check(std::memcmp(got.u32, qnan, 16) == 0, "vmsum3", "overflow QNaN", case_no);
 }
 
+void TestVmsum4() {
+  constexpr u32 kQNaN = 0x7FC00000u;
+  constexpr u32 kPlusInf = 0x7F800000u;
+  constexpr u32 kMinusInf = 0xFF800000u;
+  constexpr u32 kMaxFloat = 0x7F7FFFFFu;
+  constexpr u32 kMinusMax = 0xFF7FFFFFu;
+  const u32 edges[] = {0u, 0x80000000u, 0x00000001u, 0x007FFFFFu, 0x00800000u,
+                       0x3F800000u, 0xBF800000u, 0x40000000u, kMaxFloat, kMinusMax,
+                       kPlusInf, kMinusInf, kQNaN, 0x7FC12345u, 0x7F800001u,
+                       0x5F800000u, 0x5F000000u, 0xFFC00001u};
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    const simde__m128 ax = simde_mm_castsi128_ps(Load(a.u8));
+    const simde__m128 bx = simde_mm_castsi128_ps(Load(b.u8));
+    const simde__m128 got = Vmsum4fp128(ax, bx);
+    const simde__m128 legacy = LegacyVmsum<0xFF>(ax, bx);
+    CheckVmsum("vmsum4", case_no, a, b, got, legacy, true);
+    ++case_no;
+  };
+  auto splat = [](u32 value) {
+    VRegister r;
+    for (int i = 0; i < 4; ++i) r.u32[i] = value;
+    return r;
+  };
+  for (u32 x : edges) {
+    for (u32 y : edges) check(splat(x), splat(y));
+  }
+  for (int i = 0; i < 512; ++i) {
+    VRegister a, b;
+    for (int lane = 0; lane < 4; ++lane) {
+      a.u32[lane] = edges[(NextRandom() + lane * 7 + i) % (sizeof(edges) / sizeof(edges[0]))];
+      b.u32[lane] = edges[(NextRandom() + lane * 5 + i) % (sizeof(edges) / sizeof(edges[0]))];
+    }
+    check(a, b);
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+  for (int i = 0; i < 5000; ++i) {
+    VRegister a, b;
+    for (int lane = 0; lane < 4; ++lane) {
+      a.u32[lane] = std::bit_cast<u32>(static_cast<float>(static_cast<int>(NextRandom() % 33) - 16));
+      b.u32[lane] = std::bit_cast<u32>(static_cast<float>(static_cast<int>(NextRandom() % 33) - 16));
+    }
+    check(a, b);
+  }
+  VRegister v;
+  for (int lane = 0; lane < 4; ++lane) v.u32[lane] = kMinusMax;
+  const simde__m128 ax = simde_mm_castsi128_ps(Load(v.u8));
+  alignas(16) VRegister got;
+  Store(got.u8, simde_mm_castps_si128(Vmsum4fp128(ax, ax)));
+  const u32 qnan[4] = {kQNaN, kQNaN, kQNaN, kQNaN};
+  Check(std::memcmp(got.u32, qnan, 16) == 0, "vmsum4", "overflow QNaN", case_no);
+  VRegister big;
+  big.u32[0] = kMaxFloat;
+  big.u32[1] = big.u32[2] = big.u32[3] = 0;
+  const simde__m128 bx = simde_mm_castsi128_ps(Load(big.u8));
+  Store(got.u8, simde_mm_castps_si128(Vmsum4fp128(bx, bx)));
+  Check(std::memcmp(got.u32, qnan, 16) == 0, "vmsum4", "lane 0 overflow", case_no);
+}
+
 }  // namespace
 
 int main() {
@@ -718,6 +780,7 @@ int main() {
   TestRotateLeftHalfwords();
   TestShiftLeftByteLanes();
   TestVmsum3();
+  TestVmsum4();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;
