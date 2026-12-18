@@ -593,29 +593,21 @@ bool Build<PPC_INST_VCMPBFP>(BuilderContext& ctx) {
   auto v_b = ctx.V(ctx.insn.operands[2]);
   auto v_d = ctx.V(ctx.insn.operands[0]);
 
+  ctx.Println("\t{{");
   ctx.Println(
-      "\tsimde_mm_store_ps({}.f32, simde_mm_andnot_ps(simde_mm_cmple_ps(simde_mm_load_ps({}.f32), "
-      "simde_mm_load_ps({}.f32)), simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)))));",
-      ctx.VTemp(), v_a, v_b);
-  ctx.Println(
-      "\tsimde_mm_store_ps({}.f32, simde_mm_andnot_ps(simde_mm_cmpge_ps(simde_mm_load_ps({}.f32), "
-      "simde_mm_xor_ps(simde_mm_load_ps({}.f32), "
-      "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000))))), "
-      "simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x40000000)))));",
-      v_d, v_a, v_b);
-  ctx.Println(
-      "\tsimde_mm_store_ps({}.f32, simde_mm_or_ps(simde_mm_load_ps({}.f32), "
-      "simde_mm_load_ps({}.f32)));",
-      v_d, ctx.VTemp(), v_d);
+      "\t\tsimde__m128 bfp_result = rex::ppc::simd::CompareBoundFP("
+      "simde_mm_load_ps({}.f32), simde_mm_load_ps({}.f32));",
+      v_a, v_b);
+  ctx.Println("\t\tsimde_mm_store_ps({}.f32, bfp_result);", v_d);
 
   if (IsRecordForm(ctx.insn)) {
     ctx.Println(
-        "\t{}.SetFromMask(simde_mm_castsi128_ps(simde_mm_or_si128("
-        "simde_mm_load_si128((simde__m128i*){}.f32), "
-        "simde_mm_slli_epi32(simde_mm_load_si128((simde__m128i*){}.f32), 1))), 0xF);",
-        ctx.CR(6), v_d, v_d);
-    ctx.Println("\t{}.lt = 0;", ctx.CR(6));
+        "\t\t{}.SetFromMask(simde_mm_or_ps(bfp_result, simde_mm_castsi128_ps("
+        "simde_mm_slli_epi32(simde_mm_castps_si128(bfp_result), 1))), 0xF);",
+        ctx.CR(6));
+    ctx.Println("\t\t{}.lt = 0;", ctx.CR(6));
   }
+  ctx.Println("\t}}");
   return true;
 }
 

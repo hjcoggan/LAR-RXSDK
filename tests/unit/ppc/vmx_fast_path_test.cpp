@@ -1513,6 +1513,53 @@ void TestSaturatingPacks() {
   for (int i = 0; i < 5000; ++i) check(RandomRegister(), RandomRegister());
 }
 
+void TestCompareBoundFP() {
+  int case_no = 0;
+  auto legacy = [](simde__m128 a, simde__m128 b) {
+    simde__m128 tmp = simde_mm_andnot_ps(
+        simde_mm_cmple_ps(a, b),
+        simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<int>(0x80000000u))));
+    simde__m128 result = simde_mm_andnot_ps(
+        simde_mm_cmpge_ps(a, simde_mm_xor_ps(
+                                 b, simde_mm_castsi128_ps(simde_mm_set1_epi32(
+                                        static_cast<int>(0x80000000u))))),
+        simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x40000000))));
+    return simde_mm_or_ps(result, tmp);
+  };
+  auto check = [&](const VRegister& va, const VRegister& vb) {
+    alignas(16) f32 a[4], b[4];
+    std::memcpy(a, va.u8, 16);
+    std::memcpy(b, vb.u8, 16);
+    const simde__m128 va_f = simde_mm_castsi128_ps(Load(va.u8));
+    const simde__m128 vb_f = simde_mm_castsi128_ps(Load(vb.u8));
+    alignas(16) u32 got[4], old_result[4], want[4];
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got),
+                         simde_mm_castps_si128(CompareBoundFP(va_f, vb_f)));
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(old_result),
+                         simde_mm_castps_si128(legacy(va_f, vb_f)));
+    for (int lane = 0; lane < 4; ++lane) {
+      const u32 neg_b = std::bit_cast<u32>(b[lane]) ^ 0x80000000u;
+      const f32 flipped = std::bit_cast<f32>(neg_b);
+      want[lane] = (a[lane] <= b[lane] ? 0u : 0x80000000u) |
+                   (a[lane] >= flipped ? 0u : 0x40000000u);
+    }
+    Check(std::memcmp(got, old_result, 16) == 0, "vcmpbfp", "legacy oracle", case_no);
+    Check(std::memcmp(got, want, 16) == 0, "vcmpbfp", "scalar oracle", case_no);
+    ++case_no;
+  };
+  const VRegister edges[] = {
+      {},
+      {{0, 0x3F800000, 0xBF800000, 0x40000000}},
+      {{0x00000000, 0x80000000, 0x7F800000, 0xFF800000}},
+      {{0x7FC00000, 0x7F800001, 0xFFC00001, 0x7F7FFFFF}},
+      {{0x3F800000, 0x3F800000, 0xBF800000, 0xBF800000}},
+  };
+  for (const VRegister& va : edges) {
+    for (const VRegister& vb : edges) check(va, vb);
+  }
+  for (int i = 0; i < 10000; ++i) check(RandomRegister(), RandomRegister());
+}
+
 }  // namespace
 
 int main() {
@@ -1538,6 +1585,7 @@ int main() {
   TestConvertSaturate();
   TestSaturatingAddSub();
   TestSaturatingPacks();
+  TestCompareBoundFP();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;
