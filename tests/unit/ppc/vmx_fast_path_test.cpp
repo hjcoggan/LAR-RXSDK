@@ -379,6 +379,59 @@ void TestShiftLeftHalfwords() {
   }
 }
 
+simde__m128i LegacyShiftRightLanesU16(simde__m128i a, simde__m128i count) {
+  const simde__m128i zero = simde_mm_setzero_si128();
+  simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
+  simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
+  simde__m128i s_lo = simde_mm_unpacklo_epi16(count, zero);
+  simde__m128i s_hi = simde_mm_unpackhi_epi16(count, zero);
+  simde__m128i r_lo = simde_mm_srlv_epi32(a_lo, s_lo);
+  simde__m128i r_hi = simde_mm_srlv_epi32(a_hi, s_hi);
+  return simde_mm_packus_epi32(r_lo, r_hi);
+}
+
+VRegister ScalarShiftRightLanesU16(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 8; ++i) vD.u16[i] = static_cast<u16>(vA.u16[i] >> (vB.u16[i] & 15));
+  return vD;
+}
+
+void TestShiftRightHalfwords() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    const simde__m128i masked = simde_mm_and_si128(Load(b.u8), simde_mm_set1_epi16(0xF));
+    alignas(16) VRegister got;
+    Store(got.u8, ShiftRightLanes<u16>(Load(a.u8), masked));
+    alignas(16) VRegister legacy;
+    Store(legacy.u8, LegacyShiftRightLanesU16(Load(a.u8), masked));
+    const VRegister scalar = ScalarShiftRightLanesU16(a, b);
+    Check(std::memcmp(got.u8, legacy.u8, 16) == 0, "vsrh", "legacy oracle", case_no);
+    Check(std::memcmp(got.u8, scalar.u8, 16) == 0, "vsrh", "scalar oracle", case_no);
+    ++case_no;
+  };
+  for (int count = 0; count < 16; ++count) {
+    VRegister b;
+    for (int i = 0; i < 8; ++i) b.u16[i] = static_cast<u16>(count);
+    for (int block = 0; block < 8192; ++block) {
+      VRegister a;
+      for (int i = 0; i < 8; ++i) a.u16[i] = static_cast<u16>(block * 8 + i);
+      check(a, b);
+    }
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+  // vrlh passes count 16 for a zero rotate count; every lane must become zero.
+  VRegister a = RandomRegister();
+  for (int i = 0; i < 8; ++i) a.u16[i] = static_cast<u16>(0x1234 + i);
+  const simde__m128i sixteen = simde_mm_set1_epi16(16);
+  alignas(16) VRegister got;
+  Store(got.u8, ShiftRightLanes<u16>(Load(a.u8), sixteen));
+  VRegister zero{};
+  Check(std::memcmp(got.u8, zero.u8, 16) == 0, "vsrh", "count 16", case_no);
+}
+
 }  // namespace
 
 int main() {
@@ -389,6 +442,7 @@ int main() {
   TestShiftLeftWholeBytes();
   TestShiftRightWholeBytes();
   TestShiftLeftHalfwords();
+  TestShiftRightHalfwords();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

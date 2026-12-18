@@ -434,6 +434,27 @@ simde__m128i ShiftRightLanes(simde__m128i a, simde__m128i count);
 /** Shifts 16 bit lanes right logically by per lane counts. */
 template <>
 inline simde__m128i ShiftRightLanes<u16>(simde__m128i a, simde__m128i count) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  alignas(16) u16 values[8];
+  alignas(16) u16 counts[8];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(values), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(counts), count);
+  for (int i = 0; i < 8; ++i) {
+    values[i] = static_cast<u16>(static_cast<u32>(values[i]) >> counts[i]);
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
+#elif defined(__SSE4_1__) && !defined(__AVX2__)
+  const simde__m128i m = simde_mm_sub_epi16(simde_mm_set1_epi16(16), count);
+  const simde__m128i idx = simde_mm_mullo_epi16(m, simde_mm_set1_epi16(0x0101));
+  const simde__m128i lo = simde_mm_shuffle_epi8(
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleLow)), idx);
+  const simde__m128i hi = simde_mm_shuffle_epi8(
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleHigh)), idx);
+  const simde__m128i scale = simde_mm_blendv_epi8(lo, hi, simde_mm_set1_epi16(0xFF00));
+  const simde__m128i shifted = simde_mm_mulhi_epu16(a, scale);
+  const simde__m128i is_zero = simde_mm_cmpeq_epi16(count, simde_mm_setzero_si128());
+  return simde_mm_blendv_epi8(shifted, a, is_zero);
+#else
   simde__m128i zero = simde_mm_setzero_si128();
   simde__m128i a_lo = simde_mm_unpacklo_epi16(a, zero);
   simde__m128i a_hi = simde_mm_unpackhi_epi16(a, zero);
@@ -442,6 +463,7 @@ inline simde__m128i ShiftRightLanes<u16>(simde__m128i a, simde__m128i count) {
   simde__m128i r_lo = simde_mm_srlv_epi32(a_lo, s_lo);
   simde__m128i r_hi = simde_mm_srlv_epi32(a_hi, s_hi);
   return simde_mm_packus_epi32(r_lo, r_hi);
+#endif
 }
 
 /** Shifts 16 bit lanes right arithmetically by per lane counts. */
