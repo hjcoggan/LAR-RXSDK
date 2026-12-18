@@ -27,6 +27,18 @@
 
 namespace {
 
+#if defined(__SANITIZE_THREAD__)
+inline constexpr bool kThreadSanitized = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+inline constexpr bool kThreadSanitized = true;
+#else
+inline constexpr bool kThreadSanitized = false;
+#endif
+#else
+inline constexpr bool kThreadSanitized = false;
+#endif
+
 struct alignas(64) Slot {
   rex::u8 data[128];
 };
@@ -110,6 +122,11 @@ bool CheckPair(const rex::u8* data, rex::u32 f) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (kThreadSanitized) {
+    // Plain stores, a non-atomic reader copy and fences only: this litmus races by design.
+    std::printf("SKIP VMX store ordering under ThreadSanitizer\n");
+    return 0;
+  }
   const double seconds = argc > 1 ? std::atof(argv[1]) : 0.4;
   bool ok = true;
   auto run = [&](const char* name, auto writer, auto checker) {
