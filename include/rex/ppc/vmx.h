@@ -21,6 +21,10 @@
 
 #include <type_traits>
 
+#if defined(__AVX512VBMI__) && defined(__AVX512VL__)
+#include <simde/x86/avx512/permutex2var.h>
+#endif
+
 #include <simde/x86/avx.h>
 #include <simde/x86/avx2.h>
 #include <simde/x86/sse.h>
@@ -173,10 +177,14 @@ inline simde__m128 Convert<f32, u32>(simde__m128i src1) {
 }
 
 inline simde__m128i PermuteBytes(simde__m128i a, simde__m128i b, simde__m128i c) {
+#if defined(__AVX512VBMI__) && defined(__AVX512VL__)
+  return simde_mm_permutex2var_epi8(a, simde_mm_xor_si128(c, simde_mm_set1_epi8(15)), b);
+#else
   simde__m128i d = simde_mm_set1_epi8(0xF);
   simde__m128i e = simde_mm_sub_epi8(d, simde_mm_and_si128(c, d));
   return simde_mm_blendv_epi8(simde_mm_shuffle_epi8(a, e), simde_mm_shuffle_epi8(b, e),
                               simde_mm_slli_epi32(c, 3));
+#endif
 }
 
 /**
