@@ -265,6 +265,16 @@ VectorOf<To> ConvertSaturate(VectorOf<From> src);
 /** Converts floats to signed fixed point words with saturation (vctsxs). */
 template <>
 inline simde__m128i ConvertSaturate<i32, f32>(simde__m128 src1) {
+#if defined(__SSE4_1__)
+  const simde__m128 nan_mask = simde_mm_cmpunord_ps(src1, src1);
+  const simde__m128i truncated = simde_mm_cvttps_epi32(src1);
+  const simde__m128 overflow = simde_mm_cmpge_ps(src1, simde_mm_set1_ps(2147483648.0f));
+  const simde__m128 saturated = simde_mm_blendv_ps(
+      simde_mm_castsi128_ps(truncated),
+      simde_mm_castsi128_ps(simde_mm_set1_epi32(INT_MAX)), overflow);
+  return simde_mm_andnot_si128(simde_mm_castps_si128(nan_mask),
+                               simde_mm_castps_si128(saturated));
+#else
   simde__m128 xmm2 = simde_mm_cmpunord_ps(src1, src1);
   simde__m128i xmm0 = simde_mm_cvttps_epi32(src1);
   simde__m128i xmm1 = simde_mm_cmpeq_epi32(xmm0, simde_mm_set1_epi32(INT_MIN));
@@ -273,6 +283,7 @@ inline simde__m128i ConvertSaturate<i32, f32>(simde__m128 src1) {
                                         simde_mm_castsi128_ps(simde_mm_set1_epi32(INT_MAX)),
                                         simde_mm_castsi128_ps(xmm1));
   return simde_mm_andnot_si128(simde_mm_castps_si128(xmm2), simde_mm_castps_si128(dest));
+#endif
 }
 
 /**
@@ -287,6 +298,21 @@ inline simde__m128i ConvertSaturate<u32, f32>(simde__m128 src1) {
 #if defined(__AVX512F__) && defined(__AVX512VL__)
   const simde__m128 nonnegative = simde_mm_max_ps(src1, simde_mm_setzero_ps());
   return _mm_cvttps_epu32(nonnegative);
+#elif defined(__SSE4_1__)
+  const simde__m128 zero = simde_mm_setzero_ps();
+  const simde__m128 half = simde_mm_set1_ps(2147483648.0f);
+  const simde__m128 max_value = simde_mm_set1_ps(4294967296.0f);
+  // MAXPS returns its second operand for a NaN lane, so NaN and negative inputs both become 0.
+  simde__m128 clamped = simde_mm_max_ps(src1, zero);
+  clamped = simde_mm_min_ps(clamped, max_value);
+  const simde__m128 high = simde_mm_cmpge_ps(clamped, half);
+  const simde__m128 adjusted = simde_mm_sub_ps(clamped, simde_mm_and_ps(high, half));
+  const simde__m128i low = simde_mm_cvttps_epi32(adjusted);
+  const simde__m128i high_bit =
+      simde_mm_and_si128(simde_mm_castps_si128(high), simde_mm_set1_epi32(INT_MIN));
+  simde__m128i result = simde_mm_or_si128(low, high_bit);
+  const simde__m128 overflow = simde_mm_cmpge_ps(src1, max_value);
+  return simde_mm_or_si128(result, simde_mm_castps_si128(overflow));
 #else
   simde__m128 nan_mask = simde_mm_cmpunord_ps(src1, src1);
   simde__m128 neg_mask = simde_mm_cmplt_ps(src1, simde_mm_setzero_ps());
