@@ -1521,6 +1521,13 @@ void TestSaturatingPacks() {
       MakeRegister(0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x00000000u),
       MakeRegister(0x0000FFFFu, 0x00010000u, 0x00008000u, 0xFFFF8000u),
       MakeRegister(0x7FFFFFFFu, 0x80000000u, 0x0000FFFEu, 0x000000FFu),
+      MakeRegister(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u),
+      MakeRegister(0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu),
+      MakeRegister(0x00FF00FFu, 0x00FF00FFu, 0x00FF00FFu, 0x00FF00FFu),
+      MakeRegister(0x01000100u, 0x01000100u, 0x01000100u, 0x01000100u),
+      MakeRegister(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u),
+      MakeRegister(0x00010000u, 0x00010000u, 0x00010000u, 0x00010000u),
+      MakeRegister(0x0000FFFFu, 0x0000FFFFu, 0x0000FFFFu, 0x0000FFFFu),
   };
   auto check = [&](const VRegister& va, const VRegister& vb) {
     CheckSaturatingPack<u8, u16>(va, vb, case_no);
