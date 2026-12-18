@@ -1076,6 +1076,105 @@ void TestPackD3D() {
   RunPackType<6>(inputs, case_no);
 }
 
+simde__m128i LegacyConvertSaturateI32(simde__m128 src1) {
+  simde__m128 xmm2 = simde_mm_cmpunord_ps(src1, src1);
+  simde__m128i xmm0 = simde_mm_cvttps_epi32(src1);
+  simde__m128i xmm1 = simde_mm_cmpeq_epi32(xmm0, simde_mm_set1_epi32(INT_MIN));
+  xmm1 = simde_mm_andnot_si128(simde_mm_castps_si128(src1), xmm1);
+  simde__m128 dest = simde_mm_blendv_ps(simde_mm_castsi128_ps(xmm0),
+                                        simde_mm_castsi128_ps(simde_mm_set1_epi32(INT_MAX)),
+                                        simde_mm_castsi128_ps(xmm1));
+  return simde_mm_andnot_si128(simde_mm_castps_si128(xmm2), simde_mm_castps_si128(dest));
+}
+
+simde__m128i LegacyConvertSaturateU32(simde__m128 src1) {
+  simde__m128 nan_mask = simde_mm_cmpunord_ps(src1, src1);
+  simde__m128 neg_mask = simde_mm_cmplt_ps(src1, simde_mm_setzero_ps());
+  simde__m128 max_val = simde_mm_set1_ps(4294967295.0f);
+  simde__m128 overflow_mask = simde_mm_cmpge_ps(src1, max_val);
+  simde__m128 clamped = simde_mm_min_ps(simde_mm_max_ps(src1, simde_mm_setzero_ps()), max_val);
+  simde__m128 half_range = simde_mm_set1_ps(2147483648.0f);
+  simde__m128 high_bit_mask = simde_mm_cmpge_ps(clamped, half_range);
+  simde__m128 adjusted = simde_mm_sub_ps(clamped, simde_mm_and_ps(high_bit_mask, half_range));
+  simde__m128i result = simde_mm_or_si128(
+      simde_mm_cvttps_epi32(adjusted),
+      simde_mm_and_si128(simde_mm_castps_si128(high_bit_mask), simde_mm_set1_epi32(INT_MIN)));
+  result = simde_mm_andnot_si128(simde_mm_castps_si128(nan_mask), result);
+  result = simde_mm_andnot_si128(simde_mm_castps_si128(neg_mask), result);
+  return simde_mm_or_si128(
+      simde_mm_andnot_si128(simde_mm_castps_si128(overflow_mask), result),
+      simde_mm_and_si128(simde_mm_castps_si128(overflow_mask), simde_mm_set1_epi32(-1)));
+}
+
+u32 ScalarSaturateI32(float f) {
+  if (std::isnan(f)) return 0;
+  if (f >= 2147483648.0f) return 0x7FFFFFFFu;
+  if (f <= -2147483648.0f) return 0x80000000u;
+  return std::bit_cast<u32>(static_cast<i32>(std::trunc(f)));
+}
+
+u32 ScalarSaturateU32(float f) {
+  if (std::isnan(f) || f < 0.0f) return 0;
+  if (f >= 4294967296.0f) return 0xFFFFFFFFu;
+  return static_cast<u32>(std::trunc(f));
+}
+
+bool ScalarConvertSaturating(float f, bool is_signed) {
+  if (std::isnan(f)) return false;
+  return is_signed ? (f >= 0x1p31f || f < -0x1p31f) : (f >= 0x1p32f || f <= -1.0f);
+}
+void TestConvertSaturate() {
+  const u32 edges[] = {0x7FC00000u, 0x7F800001u, 0xFFC00001u, 0x7F800000u, 0xFF800000u,
+                       0x7F7FFFFFu, 0xFF7FFFFFu, 0x4F000000u, 0x4EFFFFFFu, 0xCF000000u,
+                       0xCF000001u, 0x4F800000u, 0x4F7FFFFFu, 0xBF800000u, 0xBF000000u,
+                       0x80000000u, 0x00000000u, 0x00000001u, 0x007FFFFFu, 0x3F800000u,
+                       0x4F000001u, 0xFEFFFFFFu, 0x7FBFFFFFu};
+  int case_no = 0;
+  auto check = [&](const float (&in)[4]) {
+    const simde__m128 v = simde_mm_load_ps(in);
+    alignas(16) u32 got_i32[4], legacy_i32[4], got_u32[4], legacy_u32[4];
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got_i32),
+                         ConvertSaturate<i32, f32>(v));
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(legacy_i32),
+                         LegacyConvertSaturateI32(v));
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got_u32),
+                         ConvertSaturate<u32, f32>(v));
+    simde_mm_store_si128(reinterpret_cast<simde__m128i*>(legacy_u32),
+                         LegacyConvertSaturateU32(v));
+    Check(std::memcmp(got_i32, legacy_i32, 16) == 0, "vctsxs", "legacy oracle", case_no);
+    Check(std::memcmp(got_u32, legacy_u32, 16) == 0, "vctuxs", "legacy oracle", case_no);
+    const bool got_sat_s = IsConvertSaturating<true>(v);
+    const bool got_sat_u = IsConvertSaturating<false>(v);
+    bool scalar_sat_s = false, scalar_sat_u = false;
+    for (int lane = 0; lane < 4; ++lane) {
+      const u32 want_i32 = ScalarSaturateI32(in[lane]);
+      const u32 want_u32 = ScalarSaturateU32(in[lane]);
+      Check(got_i32[lane] == want_i32, "vctsxs", "scalar oracle", case_no);
+      Check(got_u32[lane] == want_u32, "vctuxs", "scalar oracle", case_no);
+      scalar_sat_s |= ScalarConvertSaturating(in[lane], true);
+      scalar_sat_u |= ScalarConvertSaturating(in[lane], false);
+    }
+    Check(got_sat_s == scalar_sat_s, "vctsxs", "saturation flag", case_no);
+    Check(got_sat_u == scalar_sat_u, "vctuxs", "saturation flag", case_no);
+    ++case_no;
+  };
+  for (int i = 0; i < static_cast<int>(sizeof(edges) / sizeof(edges[0])); i += 4) {
+    float in[4];
+    for (int lane = 0; lane < 4; ++lane) {
+      in[lane] = std::bit_cast<float>(
+          edges[(i + lane) % (sizeof(edges) / sizeof(edges[0]))]);
+    }
+    check(in);
+  }
+  for (int i = 0; i < 20000; ++i) {
+    float in[4];
+    for (int lane = 0; lane < 4; ++lane) {
+      in[lane] = std::bit_cast<float>(static_cast<u32>(NextRandom()));
+    }
+    check(in);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1095,6 +1194,7 @@ int main() {
   TestStoreVectorLeft();
   TestConvertUnsigned();
   TestPackD3D();
+  TestConvertSaturate();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;
