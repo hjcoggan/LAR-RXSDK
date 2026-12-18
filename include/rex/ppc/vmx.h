@@ -306,7 +306,24 @@ inline simde__m128i ShiftLeftBits(simde__m128i a, simde__m128i b) {
  *
  * @param b The byte count source.
  */
+alignas(16) inline constexpr auto kShiftLeftBytesMask = [] {
+  std::array<std::array<u8, 16>, 16> masks{};
+  for (int shift = 0; shift < 16; ++shift) {
+    for (int lane = 0; lane < 16; ++lane) {
+      masks[shift][lane] = lane >= shift ? static_cast<u8>(lane - shift) : static_cast<u8>(0x80);
+    }
+  }
+  return masks;
+}();
+
 inline simde__m128i ShiftLeftBytes(simde__m128i a, simde__m128i b) {
+#if defined(__SSSE3__)
+  const unsigned offset = (static_cast<unsigned>(simde_mm_cvtsi128_si32(b)) & 0x78u) * 2u;
+  const u8* masks = kShiftLeftBytesMask[0].data();
+  const simde__m128i control =
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(masks + offset));
+  return simde_mm_shuffle_epi8(a, control);
+#else
   int shift_bytes = (simde_mm_extract_epi8(b, 0) >> 3) & 0xF;
   if (shift_bytes == 0)
     return a;
@@ -318,6 +335,7 @@ inline simde__m128i ShiftLeftBytes(simde__m128i a, simde__m128i b) {
   memset(dst, 0, sizeof(dst));
   memcpy(dst + shift_bytes, src, 16 - shift_bytes);
   return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(dst));
+#endif
 }
 
 /**

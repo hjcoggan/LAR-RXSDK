@@ -243,6 +243,49 @@ void TestShiftRightByteLanes() {
   }
 }
 
+VRegister LegacyShiftLeftWholeBytes(const VRegister& vA, const VRegister& vB) {
+  const int shift = (vB.u8[0] >> 3) & 15;
+  if (shift == 0) return vA;
+  VRegister vD{};
+  std::memcpy(vD.u8 + shift, vA.u8, 16 - shift);
+  return vD;
+}
+
+VRegister ScalarShiftLeftWholeBytes(const VRegister& vA, const VRegister& vB) {
+  const int shift = (vB.u8[0] >> 3) & 15;
+  VRegister vD{};
+  for (int lane = shift; lane < 16; ++lane) vD.u8[lane] = vA.u8[lane - shift];
+  return vD;
+}
+
+void TestShiftLeftWholeBytes() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    alignas(16) VRegister got;
+    Store(got.u8, ShiftLeftBytes(Load(a.u8), Load(b.u8)));
+    const VRegister legacy = LegacyShiftLeftWholeBytes(a, b);
+    const VRegister scalar = ScalarShiftLeftWholeBytes(a, b);
+    Check(std::memcmp(got.u8, legacy.u8, 16) == 0, "vslo", "legacy oracle", case_no);
+    Check(std::memcmp(got.u8, scalar.u8, 16) == 0, "vslo", "scalar oracle", case_no);
+    ++case_no;
+  };
+  const VRegister patterns[] = {
+      {},
+      {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+      {{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0}},
+  };
+  for (int byte0 = 0; byte0 < 256; ++byte0) {
+    VRegister b = RandomRegister();
+    b.u8[0] = static_cast<u8>(byte0);
+    for (const auto& a : patterns) check(a, b);
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -250,6 +293,7 @@ int main() {
   TestPermuteBytes();
   TestRotateLeftWords();
   TestShiftRightByteLanes();
+  TestShiftLeftWholeBytes();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;
