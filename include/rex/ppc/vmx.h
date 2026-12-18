@@ -402,7 +402,7 @@ inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
     values[i] = static_cast<u16>(static_cast<u32>(values[i]) << counts[i]);
   }
   return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
-#elif defined(__SSSE3__)
+#elif defined(__SSE4_1__)
   const simde__m128i idx = simde_mm_mullo_epi16(count, simde_mm_set1_epi16(0x0101));
   const simde__m128i lo = simde_mm_shuffle_epi8(
       simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(kShiftLaneScaleLow)), idx);
@@ -517,7 +517,7 @@ inline simde__m128i ShiftRightLanes<u8>(simde__m128i a, simde__m128i count) {
     values[i] = static_cast<u8>(values[i] >> (counts[i] & 7));
   }
   return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
-#else
+#elif defined(__SSE4_1__)
   const simde__m128i mask1 = simde_mm_set1_epi16(0x7F7F);
   const simde__m128i mask2 = simde_mm_set1_epi16(0x3F3F);
   const simde__m128i mask4 = simde_mm_set1_epi16(0x0F0F);
@@ -529,6 +529,15 @@ inline simde__m128i ShiftRightLanes<u8>(simde__m128i a, simde__m128i count) {
   r = simde_mm_blendv_epi8(r, simde_mm_and_si128(simde_mm_srli_epi16(r, 4), mask4),
                            simde_mm_slli_epi16(count, 5));
   return r;
+#else
+  alignas(16) u8 values[16];
+  alignas(16) u8 counts[16];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(values), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(counts), count);
+  for (int i = 0; i < 16; ++i) {
+    values[i] = static_cast<u8>(values[i] >> (counts[i] & 7));
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
 #endif
 }
 
@@ -545,7 +554,7 @@ inline simde__m128i ShiftRightLanes<i8>(simde__m128i a, simde__m128i count) {
     values[i] = static_cast<i8>(values[i] >> (counts[i] & 7));
   }
   return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
-#else
+#elif defined(__SSE4_1__)
   const simde__m128i zero = simde_mm_setzero_si128();
   const simde__m128i sign = simde_mm_cmpgt_epi8(zero, a);
   const simde__m128i fill1 = simde_mm_and_si128(sign, simde_mm_set1_epi8(static_cast<char>(0x80)));
@@ -565,6 +574,15 @@ inline simde__m128i ShiftRightLanes<i8>(simde__m128i a, simde__m128i count) {
       r, simde_mm_or_si128(simde_mm_and_si128(simde_mm_srli_epi16(r, 4), mask4), fill4),
       simde_mm_slli_epi16(count, 5));
   return r;
+#else
+  alignas(16) i8 values[16];
+  alignas(16) u8 counts[16];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(values), a);
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(counts), count);
+  for (int i = 0; i < 16; ++i) {
+    values[i] = static_cast<i8>(values[i] >> (counts[i] & 7));
+  }
+  return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
 #endif
 }
 
@@ -602,7 +620,7 @@ inline simde__m128i RotateLeftLanes<u16>(simde__m128i a, simde__m128i count) {
     values[i] = static_cast<u16>((values[i] << c) | (values[i] >> ((16 - c) & 15)));
   }
   return simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(values));
-#elif defined(__SSSE3__)
+#elif defined(__SSE4_1__)
   const simde__m128i sh = simde_mm_and_si128(count, simde_mm_set1_epi16(0xF));
   const simde__m128i idx = simde_mm_mullo_epi16(sh, simde_mm_set1_epi16(0x0101));
   const simde__m128i lo = simde_mm_shuffle_epi8(
