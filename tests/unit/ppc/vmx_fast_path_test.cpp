@@ -1437,34 +1437,34 @@ void TestSaturatingAddSub() {
   };
   for (const VRegister& va : edges) {
     for (const VRegister& vb : edges) {
-      CheckSaturatingAdd<s8>(va, vb, case_no);
+      CheckSaturatingAdd<i8>(va, vb, case_no);
       CheckSaturatingAdd<u8>(va, vb, case_no);
-      CheckSaturatingAdd<s16>(va, vb, case_no);
+      CheckSaturatingAdd<i16>(va, vb, case_no);
       CheckSaturatingAdd<u16>(va, vb, case_no);
-      CheckSaturatingAdd<s32>(va, vb, case_no);
+      CheckSaturatingAdd<i32>(va, vb, case_no);
       CheckSaturatingAdd<u32>(va, vb, case_no);
-      CheckSaturatingSub<s8>(va, vb, case_no);
+      CheckSaturatingSub<i8>(va, vb, case_no);
       CheckSaturatingSub<u8>(va, vb, case_no);
-      CheckSaturatingSub<s16>(va, vb, case_no);
+      CheckSaturatingSub<i16>(va, vb, case_no);
       CheckSaturatingSub<u16>(va, vb, case_no);
-      CheckSaturatingSub<s32>(va, vb, case_no);
+      CheckSaturatingSub<i32>(va, vb, case_no);
       CheckSaturatingSub<u32>(va, vb, case_no);
     }
   }
   for (int i = 0; i < 5000; ++i) {
     const VRegister va = RandomRegister();
     const VRegister vb = RandomRegister();
-    CheckSaturatingAdd<s8>(va, vb, case_no);
+    CheckSaturatingAdd<i8>(va, vb, case_no);
     CheckSaturatingAdd<u8>(va, vb, case_no);
-    CheckSaturatingAdd<s16>(va, vb, case_no);
+    CheckSaturatingAdd<i16>(va, vb, case_no);
     CheckSaturatingAdd<u16>(va, vb, case_no);
-    CheckSaturatingAdd<s32>(va, vb, case_no);
+    CheckSaturatingAdd<i32>(va, vb, case_no);
     CheckSaturatingAdd<u32>(va, vb, case_no);
-    CheckSaturatingSub<s8>(va, vb, case_no);
+    CheckSaturatingSub<i8>(va, vb, case_no);
     CheckSaturatingSub<u8>(va, vb, case_no);
-    CheckSaturatingSub<s16>(va, vb, case_no);
+    CheckSaturatingSub<i16>(va, vb, case_no);
     CheckSaturatingSub<u16>(va, vb, case_no);
-    CheckSaturatingSub<s32>(va, vb, case_no);
+    CheckSaturatingSub<i32>(va, vb, case_no);
     CheckSaturatingSub<u32>(va, vb, case_no);
   }
 }
@@ -1524,11 +1524,11 @@ void TestSaturatingPacks() {
   };
   auto check = [&](const VRegister& va, const VRegister& vb) {
     CheckSaturatingPack<u8, u16>(va, vb, case_no);
-    CheckSaturatingPack<u8, s16>(va, vb, case_no);
-    CheckSaturatingPack<i8, s16>(va, vb, case_no);
+    CheckSaturatingPack<u8, i16>(va, vb, case_no);
+    CheckSaturatingPack<i8, i16>(va, vb, case_no);
     CheckSaturatingPack<u16, u32>(va, vb, case_no);
-    CheckSaturatingPack<u16, s32>(va, vb, case_no);
-    CheckSaturatingPack<i16, s32>(va, vb, case_no);
+    CheckSaturatingPack<u16, i32>(va, vb, case_no);
+    CheckSaturatingPack<i16, i32>(va, vb, case_no);
   };
   for (const VRegister& va : edges) {
     for (const VRegister& vb : edges) check(va, vb);

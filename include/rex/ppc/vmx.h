@@ -855,7 +855,7 @@ inline bool AnyLaneDiffers(simde__m128i wrapped, simde__m128i saturated) {
 /**
  * Adds the lanes of two vectors with saturation and reports whether any lane clamped.
  *
- * @tparam T The element type: s8, u8, s16, u16, s32 or u32.
+ * @tparam T The element type: i8, u8, i16, u16, i32 or u32.
  * @param a The first addend.
  * @param b The second addend.
  * @param saturated Set to 1 when any lane lies outside the range of T, otherwise 0.
@@ -866,7 +866,7 @@ simde__m128i SaturatingAdd(simde__m128i a, simde__m128i b, u8& saturated) noexce
 
 /** Saturating signed byte add (vaddsbs). */
 template <>
-inline simde__m128i SaturatingAdd<s8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+inline simde__m128i SaturatingAdd<i8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
   const simde__m128i wrapped = simde_mm_add_epi8(a, b);
   const simde__m128i result = simde_mm_adds_epi8(a, b);
   saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
@@ -884,7 +884,7 @@ inline simde__m128i SaturatingAdd<u8>(simde__m128i a, simde__m128i b, u8& satura
 
 /** Saturating signed halfword add (vaddshs). */
 template <>
-inline simde__m128i SaturatingAdd<s16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+inline simde__m128i SaturatingAdd<i16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
   const simde__m128i wrapped = simde_mm_add_epi16(a, b);
   const simde__m128i result = simde_mm_adds_epi16(a, b);
   saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
@@ -902,7 +902,7 @@ inline simde__m128i SaturatingAdd<u16>(simde__m128i a, simde__m128i b, u8& satur
 
 /** Saturating signed word add (vaddsws). */
 template <>
-inline simde__m128i SaturatingAdd<s32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+inline simde__m128i SaturatingAdd<i32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
   const simde__m128i sum = simde_mm_add_epi32(a, b);
   const simde__m128i overflow =
       simde_mm_and_si128(simde_mm_xor_si128(a, sum), simde_mm_xor_si128(b, sum));
@@ -927,7 +927,7 @@ inline simde__m128i SaturatingAdd<u32>(simde__m128i a, simde__m128i b, u8& satur
 /**
  * Subtracts the lanes of two vectors with saturation and reports whether any lane clamped.
  *
- * @tparam T The element type: s8, u8, s16, u16, s32 or u32.
+ * @tparam T The element type: i8, u8, i16, u16, i32 or u32.
  * @param a The minuend.
  * @param b The subtrahend.
  * @param saturated Set to 1 when any lane lies outside the range of T, otherwise 0.
@@ -938,7 +938,7 @@ simde__m128i SaturatingSub(simde__m128i a, simde__m128i b, u8& saturated) noexce
 
 /** Saturating signed byte subtract (vsubsbs). */
 template <>
-inline simde__m128i SaturatingSub<s8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+inline simde__m128i SaturatingSub<i8>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
   const simde__m128i wrapped = simde_mm_sub_epi8(a, b);
   const simde__m128i result = simde_mm_subs_epi8(a, b);
   saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
@@ -956,7 +956,7 @@ inline simde__m128i SaturatingSub<u8>(simde__m128i a, simde__m128i b, u8& satura
 
 /** Saturating signed halfword subtract (vsubshs). */
 template <>
-inline simde__m128i SaturatingSub<s16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+inline simde__m128i SaturatingSub<i16>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
   const simde__m128i wrapped = simde_mm_sub_epi16(a, b);
   const simde__m128i result = simde_mm_subs_epi16(a, b);
   saturated = detail::AnyLaneDiffers(wrapped, result) ? 1 : 0;
@@ -974,7 +974,7 @@ inline simde__m128i SaturatingSub<u16>(simde__m128i a, simde__m128i b, u8& satur
 
 /** Saturating signed word subtract (vsubsws). */
 template <>
-inline simde__m128i SaturatingSub<s32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
+inline simde__m128i SaturatingSub<i32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
   const simde__m128i difference = simde_mm_sub_epi32(a, b);
   const simde__m128i overflow =
       simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, difference));
@@ -1001,7 +1001,7 @@ inline simde__m128i SaturatingSub<u32>(simde__m128i a, simde__m128i b, u8& satur
  * The first argument fills the low half of the result and the second the high half.
  *
  * @tparam To The destination element type: u8, i8, u16 or i16.
- * @tparam From The source element type: u16, s16, u32 or s32.
+ * @tparam From The source element type: u16, i16, u32 or i32.
  * @param a The source for the low half.
  * @param b The source for the high half.
  * @param saturated Set to 1 when any source lane lies outside the destination range.
@@ -1024,7 +1024,7 @@ inline simde__m128i SaturatingPack<u8, u16>(simde__m128i a, simde__m128i b,
 
 /** Saturating pack of signed halfwords to unsigned bytes (vpkshus). */
 template <>
-inline simde__m128i SaturatingPack<u8, s16>(simde__m128i a, simde__m128i b,
+inline simde__m128i SaturatingPack<u8, i16>(simde__m128i a, simde__m128i b,
                                             u8& saturated) noexcept {
   const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(0xFF00));
   saturated =
@@ -1034,7 +1034,7 @@ inline simde__m128i SaturatingPack<u8, s16>(simde__m128i a, simde__m128i b,
 
 /** Saturating pack of signed halfwords to signed bytes (vpkshss). */
 template <>
-inline simde__m128i SaturatingPack<i8, s16>(simde__m128i a, simde__m128i b,
+inline simde__m128i SaturatingPack<i8, i16>(simde__m128i a, simde__m128i b,
                                             u8& saturated) noexcept {
   const simde__m128i low = simde_mm_set1_epi16(static_cast<i16>(-128));
   const simde__m128i high_mask = simde_mm_set1_epi16(static_cast<i16>(0xFF00));
@@ -1058,7 +1058,7 @@ inline simde__m128i SaturatingPack<u16, u32>(simde__m128i a, simde__m128i b,
 
 /** Saturating pack of signed words to unsigned halfwords (vpkswus). */
 template <>
-inline simde__m128i SaturatingPack<u16, s32>(simde__m128i a, simde__m128i b,
+inline simde__m128i SaturatingPack<u16, i32>(simde__m128i a, simde__m128i b,
                                              u8& saturated) noexcept {
   const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(0xFFFF0000u));
   saturated =
@@ -1068,7 +1068,7 @@ inline simde__m128i SaturatingPack<u16, s32>(simde__m128i a, simde__m128i b,
 
 /** Saturating pack of signed words to signed halfwords (vpkswss). */
 template <>
-inline simde__m128i SaturatingPack<i16, s32>(simde__m128i a, simde__m128i b,
+inline simde__m128i SaturatingPack<i16, i32>(simde__m128i a, simde__m128i b,
                                              u8& saturated) noexcept {
   const simde__m128i low = simde_mm_set1_epi32(static_cast<i32>(-32768));
   const simde__m128i high_mask = simde_mm_set1_epi32(static_cast<i32>(0xFFFF0000u));

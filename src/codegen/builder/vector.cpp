@@ -33,22 +33,20 @@ namespace {
  * Emits a saturating binary helper that returns the result and updates VSCR through an out flag.
  *
  * @param function The rex::ppc::simd helper name.
- * @param element_type The element type name, such as s16 or u32.
+ * @param element_type The element type alias, such as i16 or u32.
  */
 void EmitSaturatingBinary(BuilderContext& ctx, const char* function, const char* element_type) {
   const auto v_d = ctx.V(ctx.insn.operands[0]);
   const auto v_a = ctx.V(ctx.insn.operands[1]);
   const auto v_b = ctx.V(ctx.insn.operands[2]);
   ctx.Println("\t{{");
-  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.{});", v_a,
-              element_type);
-  ctx.Println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.{});", v_b,
-              element_type);
+  ctx.Println("\t\tsimde__m128i a = simde_mm_load_si128((simde__m128i*){}.u8);", v_a);
+  ctx.Println("\t\tsimde__m128i b = simde_mm_load_si128((simde__m128i*){}.u8);", v_b);
   ctx.Println("\t\tu8 saturated = 0;");
   ctx.Println("\t\tsimde__m128i result = rex::ppc::simd::{}<{}>(a, b, saturated);", function,
               element_type);
   ctx.Println("\t\tctx.vscr.sat |= saturated;");
-  ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.{}, result);", v_d, element_type);
+  ctx.Println("\t\tsimde_mm_store_si128((simde__m128i*){}.u8, result);", v_d);
   ctx.Println("\t}}");
 }
 
@@ -285,19 +283,19 @@ bool Build<PPC_INST_VRFIZ>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VADDSBS>(BuilderContext& ctx) {
-  EmitSaturatingBinary(ctx, "SaturatingAdd", "s8");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "i8");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VADDSHS>(BuilderContext& ctx) {
-  EmitSaturatingBinary(ctx, "SaturatingAdd", "s16");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "i16");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VADDSWS>(BuilderContext& ctx) {
-  EmitSaturatingBinary(ctx, "SaturatingAdd", "s32");
+  EmitSaturatingBinary(ctx, "SaturatingAdd", "i32");
   return true;
 }
 
@@ -339,7 +337,7 @@ bool Build<PPC_INST_VADDUHS>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSUBSWS>(BuilderContext& ctx) {
-  EmitSaturatingBinary(ctx, "SaturatingSub", "s32");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "i32");
   return true;
 }
 
@@ -441,7 +439,7 @@ bool Build<PPC_INST_VMINUW>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSUBSBS>(BuilderContext& ctx) {
-  EmitSaturatingBinary(ctx, "SaturatingSub", "s8");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "i8");
   return true;
 }
 
@@ -459,7 +457,7 @@ bool Build<PPC_INST_VMINUB>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSUBSHS>(BuilderContext& ctx) {
-  EmitSaturatingBinary(ctx, "SaturatingSub", "s16");
+  EmitSaturatingBinary(ctx, "SaturatingSub", "i16");
   return true;
 }
 
@@ -1113,7 +1111,7 @@ bool Build<PPC_INST_VSPLTW>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VPKSHUS>(BuilderContext& ctx) {
-  EmitSaturatingPack(ctx, "SaturatingPack<u8, s16>");
+  EmitSaturatingPack(ctx, "SaturatingPack<u8, i16>");
   return true;
 }
 
@@ -1174,19 +1172,19 @@ bool Build<PPC_INST_VPKUWUS>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VPKSHSS>(BuilderContext& ctx) {
-  EmitSaturatingPack(ctx, "SaturatingPack<i8, s16>");
+  EmitSaturatingPack(ctx, "SaturatingPack<i8, i16>");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKSWSS>(BuilderContext& ctx) {
-  EmitSaturatingPack(ctx, "SaturatingPack<i16, s32>");
+  EmitSaturatingPack(ctx, "SaturatingPack<i16, i32>");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_VPKSWUS>(BuilderContext& ctx) {
-  EmitSaturatingPack(ctx, "SaturatingPack<u16, s32>");
+  EmitSaturatingPack(ctx, "SaturatingPack<u16, i32>");
   return true;
 }
 
