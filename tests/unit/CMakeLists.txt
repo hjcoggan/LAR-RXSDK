@@ -900,6 +900,20 @@ foreach (_entry IN ITEMS "zero|needs a nonzero address" "misaligned|must be alig
   )
 endforeach ()
 
+# Standalone vector helper tests. Each program has its own main and needs only the public headers
+# and SIMDe, so it also builds in a tree without Catch2 or the other thirdparty sources.
+add_executable(vmx-fast-path-test ppc/vmx_fast_path_test.cpp)
+target_include_directories(vmx-fast-path-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(vmx-fast-path-test PRIVATE simde)
+rexglue_link_host_allocator(vmx-fast-path-test)
+add_test(NAME "unit.vmx_fast_path_test" COMMAND $<TARGET_FILE:vmx-fast-path-test>)
+
+add_executable(vmx-store-ordering-test ppc/vmx_store_ordering_test.cpp)
+target_include_directories(vmx-store-ordering-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(vmx-store-ordering-test PRIVATE simde)
+rexglue_link_host_allocator(vmx-store-ordering-test)
+add_test(NAME "unit.vmx_store_ordering_test" COMMAND $<TARGET_FILE:vmx-store-ordering-test>)
+
 include(Catch)
 set(_unit_test_spec "")
 if (REXGLUE_ENABLE_TSAN)
