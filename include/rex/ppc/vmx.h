@@ -216,19 +216,6 @@ inline simde__m128i PermuteBytes(simde__m128i a, simde__m128i b, simde__m128i c)
 }
 
 /**
- * Builds the vcmpbfp result bits for each float lane: bit 31 is set unless a <= b and bit 30
- * is set unless a >= -b.
- */
-inline simde__m128 CompareBoundFP(simde__m128 a, simde__m128 b) {
-  const simde__m128 sign = simde_mm_castsi128_ps(simde_mm_set1_epi32(static_cast<int>(0x80000000u)));
-  const simde__m128 bit30 = simde_mm_castsi128_ps(simde_mm_set1_epi32(0x40000000));
-  const simde__m128 less_equal = simde_mm_cmple_ps(a, b);
-  const simde__m128 greater_equal = simde_mm_cmpge_ps(a, simde_mm_xor_ps(b, sign));
-  return simde_mm_or_ps(simde_mm_andnot_ps(less_equal, sign),
-                        simde_mm_andnot_ps(greater_equal, bit30));
-}
-
-/**
  * Compares the lanes of two vectors for greater than.
  *
  * @return All ones in lanes where a is greater than b.
