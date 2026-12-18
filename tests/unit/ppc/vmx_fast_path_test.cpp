@@ -193,17 +193,38 @@ VRegister ScalarShiftRightBytes(const VRegister& vA, const VRegister& vB) {
   return vD;
 }
 
+VRegister LegacyShiftRightBytesArithmetic(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 16; ++i) vD.s8[i] = vA.s8[i] >> (vB.u8[i] & 7);
+  return vD;
+}
+
+VRegister ScalarShiftRightBytesArithmetic(const VRegister& vA, const VRegister& vB) {
+  VRegister vD;
+  for (int i = 0; i < 16; ++i) {
+    const int value = vA.s8[i];
+    const int count = vB.u8[i] & 7;
+    vD.s8[i] = static_cast<i8>(value < 0 ? ~(~value >> count) : (value >> count));
+  }
+  return vD;
+}
+
 void TestShiftRightByteLanes() {
   int case_no = 0;
   auto check = [&](const VRegister& a, const VRegister& b) {
-    alignas(16) VRegister got_logical;
+    alignas(16) VRegister got_logical, got_arith;
     Store(got_logical.u8, ShiftRightLanes<u8>(Load(a.u8), Load(b.u8)));
+    Store(got_arith.u8, ShiftRightLanes<i8>(Load(a.u8), Load(b.u8)));
     const VRegister want_logical = LegacyShiftRightBytes(a, b);
     const VRegister scalar_logical = ScalarShiftRightBytes(a, b);
+    const VRegister want_arith = LegacyShiftRightBytesArithmetic(a, b);
+    const VRegister scalar_arith = ScalarShiftRightBytesArithmetic(a, b);
     Check(std::memcmp(got_logical.u8, want_logical.u8, 16) == 0, "vsrb", "legacy oracle",
           case_no);
     Check(std::memcmp(got_logical.u8, scalar_logical.u8, 16) == 0, "vsrb", "scalar oracle",
           case_no);
+    Check(std::memcmp(got_arith.u8, want_arith.u8, 16) == 0, "vsrab", "legacy oracle", case_no);
+    Check(std::memcmp(got_arith.u8, scalar_arith.u8, 16) == 0, "vsrab", "scalar oracle", case_no);
     ++case_no;
   };
   for (int count = 0; count < 8; ++count) {

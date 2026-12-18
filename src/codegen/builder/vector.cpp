@@ -984,9 +984,7 @@ bool Build<PPC_INST_VSRB>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_VSRAB>(BuilderContext& ctx) {
-  for (size_t i = 0; i < 16; i++)
-    ctx.Println("\t{}.s8[{}] = {}.s8[{}] >> ({}.u8[{}] & 0x7);", ctx.V(ctx.insn.operands[0]), i,
-                ctx.V(ctx.insn.operands[1]), i, ctx.V(ctx.insn.operands[2]), i);
+  ctx.EmitVecBinaryHelper("ShiftRightLanes<i8>");
   return true;
 }
 
