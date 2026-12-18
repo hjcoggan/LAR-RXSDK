@@ -823,6 +823,88 @@ void TestStoreVectorLeft() {
   }
 }
 
+simde__m128 LegacyConvertUnsigned(simde__m128i src1) {
+  simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
+  simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
+  xmm0 = simde_mm_srli_epi32(xmm0, 31);
+  xmm0 = simde_mm_add_epi32(xmm0, xmm1);
+  xmm0 = simde_mm_srai_epi32(xmm0, 8);
+  xmm0 = simde_mm_add_epi32(xmm0, simde_mm_set1_epi32(0x4F800000));
+  simde__m128 xmm2 = simde_mm_cvtepi32_ps(src1);
+  return simde_mm_blendv_ps(xmm2, simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(src1));
+}
+
+u32 ScalarRoundUnsignedToFloat(u32 x, u32 mode) {
+  if (x == 0) return 0;
+  const int k = 31 - std::countl_zero(x);
+  if (k <= 23) return std::bit_cast<u32>(static_cast<float>(x));
+  const int shift = k - 23;
+  u64 sig = x >> shift;
+  const u64 rem = x & ((1ull << shift) - 1);
+  const u64 half = 1ull << (shift - 1);
+  bool round_up = false;
+  if (mode == SIMDE_MM_ROUND_NEAREST) {
+    round_up = rem > half || (rem == half && (sig & 1));
+  } else if (mode == SIMDE_MM_ROUND_UP) {
+    round_up = rem != 0;
+  }
+  if (round_up) ++sig;
+  int exp = k;
+  if (sig == (1ull << 24)) {
+    sig >>= 1;
+    ++exp;
+  }
+  return (static_cast<u32>(exp + 127) << 23) | (static_cast<u32>(sig) & 0x7FFFFF);
+}
+
+u32 ScalarConvertUnsigned(u32 x, u32 mode) {
+  const u32 effective = (x & 0x80000000u) != 0 ? SIMDE_MM_ROUND_NEAREST : mode;
+  return ScalarRoundUnsignedToFloat(x, effective);
+}
+
+void TestConvertUnsigned() {
+  const u32 modes[] = {SIMDE_MM_ROUND_NEAREST, SIMDE_MM_ROUND_TOWARD_ZERO,
+                       SIMDE_MM_ROUND_UP, SIMDE_MM_ROUND_DOWN};
+  const u32 edges[] = {0u, 1u, 2u, 3u, 0x7FFFFFu, 0x800000u, 0x800001u, 0xFFFFFFu,
+                       0x1000000u, 0x1000001u, 0x12345678u, 0x7FFFFFF0u, 0x7FFFFFFFu,
+                       0x80000000u, 0x80000001u, 0x80000003u, 0xFFFFFF00u, 0xFFFFFF01u,
+                       0xFFFFFF80u, 0xFFFFFFFEu, 0xFFFFFFFFu, 0xA5A5A5A5u};
+  const u32 saved = simde_mm_getcsr();
+  int case_no = 0;
+  for (u32 mode : modes) {
+    simde_mm_setcsr((saved & ~static_cast<u32>(SIMDE_MM_ROUND_MASK)) | mode);
+    auto check = [&](const u32 (&in)[4]) {
+      const simde__m128i v = simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(in));
+      alignas(16) u32 got[4], legacy[4];
+      simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got),
+                           simde_mm_castps_si128(Convert<f32, u32>(v)));
+      simde_mm_store_si128(reinterpret_cast<simde__m128i*>(legacy),
+                           simde_mm_castps_si128(LegacyConvertUnsigned(v)));
+      Check(std::memcmp(got, legacy, 16) == 0, "convert", "legacy oracle", case_no);
+      u32 scalar[4];
+      for (int lane = 0; lane < 4; ++lane) scalar[lane] = ScalarConvertUnsigned(in[lane], mode);
+      Check(std::memcmp(got, scalar, 16) == 0, "convert", "scalar oracle", case_no);
+      ++case_no;
+    };
+    for (int i = 0; i < static_cast<int>(sizeof(edges) / sizeof(edges[0])); i += 4) {
+      u32 in[4];
+      for (int lane = 0; lane < 4; ++lane) {
+        in[lane] = edges[(i + lane) % (sizeof(edges) / sizeof(edges[0]))];
+      }
+      check(in);
+    }
+    for (int i = 0; i < 5000; ++i) {
+      u32 in[4];
+      for (int lane = 0; lane < 4; ++lane) {
+        const u64 r = (static_cast<u64>(NextRandom()) << 32) | NextRandom();
+        in[lane] = static_cast<u32>(r);
+      }
+      check(in);
+    }
+  }
+  simde_mm_setcsr(saved);
+}
+
 }  // namespace
 
 int main() {
@@ -840,6 +922,7 @@ int main() {
   TestVmsum3();
   TestVmsum4();
   TestStoreVectorLeft();
+  TestConvertUnsigned();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

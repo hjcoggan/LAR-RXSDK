@@ -170,6 +170,17 @@ VectorOf<To> Convert(VectorOf<From> src);
 /** Converts unsigned 32 bit integers to floats. */
 template <>
 inline simde__m128 Convert<f32, u32>(simde__m128i src1) {
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+  if ((simde_mm_getcsr() & SIMDE_MM_ROUND_MASK) == SIMDE_MM_ROUND_NEAREST) {
+    using WordVector = u32 __attribute__((vector_size(16)));
+    using FloatVector = f32 __attribute__((vector_size(16)));
+    WordVector words;
+    std::memcpy(&words, &src1, sizeof(words));
+    FloatVector floats = __builtin_convertvector(words, FloatVector);
+    simde__m128 result;
+    std::memcpy(&result, &floats, sizeof(result));
+    return result;
+  }
   simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
   simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
   xmm0 = simde_mm_srli_epi32(xmm0, 31);
@@ -178,6 +189,16 @@ inline simde__m128 Convert<f32, u32>(simde__m128i src1) {
   xmm0 = simde_mm_add_epi32(xmm0, simde_mm_set1_epi32(0x4F800000));
   simde__m128 xmm2 = simde_mm_cvtepi32_ps(src1);
   return simde_mm_blendv_ps(xmm2, simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(src1));
+#else
+  simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
+  simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
+  xmm0 = simde_mm_srli_epi32(xmm0, 31);
+  xmm0 = simde_mm_add_epi32(xmm0, xmm1);
+  xmm0 = simde_mm_srai_epi32(xmm0, 8);
+  xmm0 = simde_mm_add_epi32(xmm0, simde_mm_set1_epi32(0x4F800000));
+  simde__m128 xmm2 = simde_mm_cvtepi32_ps(src1);
+  return simde_mm_blendv_ps(xmm2, simde_mm_castsi128_ps(xmm0), simde_mm_castsi128_ps(src1));
+#endif
 }
 
 inline simde__m128i PermuteBytes(simde__m128i a, simde__m128i b, simde__m128i c) {
