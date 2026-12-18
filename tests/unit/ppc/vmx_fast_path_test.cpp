@@ -865,6 +865,64 @@ void TestStoreVectorRight() {
   }
 }
 
+void LegacyStoreVectorPair(u8* left_host, u32 left_ea, u8* right_host, u32 right_ea,
+                           simde__m128i v) {
+  if (right_ea == left_ea + 16 && right_host == left_host + (16 - (left_ea & 0xF))) {
+    simde_mm_storeu_si128(reinterpret_cast<simde__m128i*>(left_host), ToGuestByteOrder(v));
+    return;
+  }
+  LegacyStoreVectorLeft(left_host, left_ea, v);
+  LegacyStoreVectorRight(right_host, right_ea, v);
+}
+
+void TestStoreVectorPair() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, u32 left_ea, u32 right_ea, bool jump_right) {
+    const simde__m128i v = Load(a.u8);
+    constexpr size_t kSize = 0x1100;
+    const size_t jump = jump_right ? 0x1000 : 0;
+    alignas(16) std::array<u8, kSize> got_buf, legacy_buf, scalar_buf;
+    for (size_t i = 0; i < kSize; ++i) {
+      got_buf[i] = legacy_buf[i] = scalar_buf[i] = 0xA5;
+    }
+    u8* got_left = got_buf.data() + left_ea;
+    u8* legacy_left = legacy_buf.data() + left_ea;
+    u8* scalar_left = scalar_buf.data() + left_ea;
+    u8* got_right = got_buf.data() + jump + (right_ea & ~0xFu);
+    u8* legacy_right = legacy_buf.data() + jump + (right_ea & ~0xFu);
+    u8* scalar_right = scalar_buf.data() + jump + (right_ea & ~0xFu);
+    StoreVectorPair(got_left, left_ea, got_right, right_ea, v);
+    LegacyStoreVectorPair(legacy_left, left_ea, legacy_right, right_ea, v);
+    const u32 left_count = 16 - (left_ea & 0xF);
+    const u32 right_count = right_ea & 0xF;
+    if (right_ea == left_ea + 16 && got_right == got_left + left_count) {
+      for (u32 i = 0; i < 16; ++i) scalar_left[i] = a.u8[15 - i];
+    } else {
+      for (u32 i = 0; i < left_count; ++i) scalar_left[i] = a.u8[15 - i];
+      for (u32 i = 0; i < right_count; ++i) scalar_right[i] = a.u8[right_count - 1 - i];
+    }
+    Check(std::memcmp(got_buf.data(), legacy_buf.data(), kSize) == 0, "storevectorpair",
+          "legacy oracle", case_no);
+    Check(std::memcmp(got_buf.data(), scalar_buf.data(), kSize) == 0, "storevectorpair",
+          "scalar oracle", case_no);
+    ++case_no;
+  };
+  const VRegister patterns[] = {
+      {},
+      {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+  };
+  for (u32 off = 0; off < 16; ++off) {
+    for (const auto& a : patterns) check(a, 16 + off, 32 + off, false);
+    for (int i = 0; i < 100; ++i) {
+      const VRegister a = RandomRegister();
+      check(a, 16 + off, 32 + off, false);
+      check(a, 21, 41, false);
+      check(a, 21, 41, true);
+    }
+  }
+}
+
 simde__m128 LegacyConvertUnsigned(simde__m128i src1) {
   simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
   simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
@@ -1266,6 +1324,7 @@ int main() {
   TestVmsum4();
   TestStoreVectorLeft();
   TestStoreVectorRight();
+  TestStoreVectorPair();
   TestConvertUnsigned();
   TestFpscrCsrSync();
   TestPackD3D();

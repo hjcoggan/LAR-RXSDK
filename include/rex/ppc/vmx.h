@@ -773,12 +773,28 @@ inline void StoreVectorRight(u8* host, u32 ea, simde__m128i v) {
  */
 inline void StoreVectorPair(u8* left_host, u32 left_ea, u8* right_host, u32 right_ea,
                             simde__m128i v) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  const u32 left_offset = left_ea & 0xF;
+  if (right_ea == left_ea + 16 && right_host == left_host + (16 - left_offset)) {
+    simde_mm_storeu_si128(reinterpret_cast<simde__m128i*>(left_host), ToGuestByteOrder(v));
+    return;
+  }
+  const simde__m128i guest = ToGuestByteOrder(v);
+  _mm_mask_storeu_epi8(left_host, static_cast<__mmask16>(0xFFFFu >> left_offset), guest);
+  const u32 right_count = right_ea & 0xF;
+  const simde__m128i right_bytes = simde_mm_shuffle_epi8(
+      v, simde_mm_load_si128(
+             reinterpret_cast<const simde__m128i*>(kStoreVectorRightShuffle[right_count].data())));
+  _mm_mask_storeu_epi8(right_host, static_cast<__mmask16>(0xFFFFu >> (16 - right_count)),
+                       right_bytes);
+#else
   if (right_ea == left_ea + 16 && right_host == left_host + (16 - (left_ea & 0xF))) {
     simde_mm_storeu_si128(reinterpret_cast<simde__m128i*>(left_host), ToGuestByteOrder(v));
     return;
   }
   StoreVectorLeft(left_host, left_ea, v);
   StoreVectorRight(right_host, right_ea, v);
+#endif
 }
 
 /** @} */
