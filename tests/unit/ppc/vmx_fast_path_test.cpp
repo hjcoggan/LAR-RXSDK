@@ -28,6 +28,14 @@ void Check(bool ok, const char* op, const char* what, int case_no) {
   }
 }
 
+void CheckCountMax(simde__m128i count, int max_count, const char* op, int case_no) {
+  alignas(16) u16 lanes[8];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(lanes), count);
+  for (int i = 0; i < 8; ++i) {
+    if (lanes[i] > static_cast<u16>(max_count)) Check(false, op, "count contract", case_no);
+  }
+}
+
 simde__m128i Load(const void* p) {
   return simde_mm_loadu_si128(static_cast<const simde__m128i*>(p));
 }
@@ -355,6 +363,7 @@ void TestShiftLeftHalfwords() {
   int case_no = 0;
   auto check = [&](const VRegister& a, const VRegister& b) {
     const simde__m128i masked = simde_mm_and_si128(Load(b.u8), simde_mm_set1_epi16(0xF));
+    CheckCountMax(masked, 15, "vslh", case_no);
     alignas(16) VRegister got;
     Store(got.u8, ShiftLeftLanes<u16>(Load(a.u8), masked));
     alignas(16) VRegister legacy;
@@ -400,6 +409,7 @@ void TestShiftRightHalfwords() {
   int case_no = 0;
   auto check = [&](const VRegister& a, const VRegister& b) {
     const simde__m128i masked = simde_mm_and_si128(Load(b.u8), simde_mm_set1_epi16(0xF));
+    CheckCountMax(masked, 15, "vsrh", case_no);
     alignas(16) VRegister got;
     Store(got.u8, ShiftRightLanes<u16>(Load(a.u8), masked));
     alignas(16) VRegister legacy;
@@ -457,6 +467,7 @@ void TestShiftRightHalfwordsArithmetic() {
   int case_no = 0;
   auto check = [&](const VRegister& a, const VRegister& b) {
     const simde__m128i masked = simde_mm_and_si128(Load(b.u8), simde_mm_set1_epi16(0xF));
+    CheckCountMax(masked, 15, "vsrah", case_no);
     alignas(16) VRegister got;
     Store(got.u8, ShiftRightLanes<i16>(Load(a.u8), masked));
     alignas(16) VRegister legacy;
@@ -523,6 +534,55 @@ void TestRotateLeftHalfwords() {
   }
 }
 
+simde__m128i LegacyShiftLeftLanesU8(simde__m128i a, simde__m128i count) {
+  const simde__m128i zero = simde_mm_setzero_si128();
+  simde__m128i a_lo = simde_mm_unpacklo_epi8(a, zero);
+  simde__m128i a_hi = simde_mm_unpackhi_epi8(a, zero);
+  simde__m128i s_lo = simde_mm_unpacklo_epi8(count, zero);
+  simde__m128i s_hi = simde_mm_unpackhi_epi8(count, zero);
+  simde__m128i r_lo = LegacyShiftLeftLanesU16(a_lo, s_lo);
+  simde__m128i r_hi = LegacyShiftLeftLanesU16(a_hi, s_hi);
+  const simde__m128i mask8 = simde_mm_set1_epi16(0xFF);
+  r_lo = simde_mm_and_si128(r_lo, mask8);
+  r_hi = simde_mm_and_si128(r_hi, mask8);
+  return simde_mm_packus_epi16(r_lo, r_hi);
+}
+
+VRegister ScalarShiftLeftByteLanes(const VRegister& a, const VRegister& b) {
+  VRegister d;
+  for (int i = 0; i < 16; ++i) d.u8[i] = static_cast<u8>(a.u8[i] << (b.u8[i] & 7));
+  return d;
+}
+
+void TestShiftLeftByteLanes() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, const VRegister& b) {
+    const simde__m128i masked = simde_mm_and_si128(Load(b.u8), simde_mm_set1_epi8(0x7));
+    alignas(16) VRegister got;
+    Store(got.u8, ShiftLeftLanes<u8>(Load(a.u8), masked));
+    alignas(16) VRegister legacy;
+    Store(legacy.u8, LegacyShiftLeftLanesU8(Load(a.u8), masked));
+    const VRegister scalar = ScalarShiftLeftByteLanes(a, b);
+    Check(std::memcmp(got.u8, legacy.u8, 16) == 0, "vslb", "legacy oracle", case_no);
+    Check(std::memcmp(got.u8, scalar.u8, 16) == 0, "vslb", "scalar oracle", case_no);
+    ++case_no;
+  };
+  for (int count = 0; count < 8; ++count) {
+    for (int block = 0; block < 16; ++block) {
+      VRegister a, b;
+      for (int i = 0; i < 16; ++i) {
+        a.u8[i] = static_cast<u8>(block * 16 + i);
+        b.u8[i] = static_cast<u8>(count | ((i & 7) << 4) | (count == 0 && i == 3 ? 0x80 : 0));
+      }
+      check(a, b);
+    }
+  }
+  for (int i = 0; i < 20000; ++i) {
+    const VRegister a = RandomRegister(), b = RandomRegister();
+    check(a, b);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -536,6 +596,7 @@ int main() {
   TestShiftRightHalfwords();
   TestShiftRightHalfwordsArithmetic();
   TestRotateLeftHalfwords();
+  TestShiftLeftByteLanes();
   if (failures != 0) {
     std::printf("%d failure(s)\n", failures);
     return 1;

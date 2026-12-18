@@ -390,7 +390,7 @@ alignas(16) inline constexpr u8 kShiftLaneScaleHigh[16] = {
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
 };
 
-/** Shifts 16 bit lanes left by per lane counts. */
+/** Shifts 16 bit lanes left by per lane counts; each count must be 0..15. */
 template <>
 inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
@@ -431,7 +431,10 @@ inline simde__m128i ShiftLeftLanes<u16>(simde__m128i a, simde__m128i count) {
 template <typename T>
 simde__m128i ShiftRightLanes(simde__m128i a, simde__m128i count);
 
-/** Shifts 16 bit lanes right logically by per lane counts. */
+/**
+ * Shifts 16 bit lanes right logically by per lane counts 0..15
+ * (the non-x86 vrlh fallback also passes 16).
+ */
 template <>
 inline simde__m128i ShiftRightLanes<u16>(simde__m128i a, simde__m128i count) {
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
@@ -466,7 +469,7 @@ inline simde__m128i ShiftRightLanes<u16>(simde__m128i a, simde__m128i count) {
 #endif
 }
 
-/** Shifts 16 bit lanes right arithmetically by per lane counts. */
+/** Shifts 16 bit lanes right arithmetically by per lane counts 0..15. */
 template <>
 inline simde__m128i ShiftRightLanes<i16>(simde__m128i a, simde__m128i count) {
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
@@ -607,7 +610,7 @@ inline simde__m128i RotateLeftLanes<u32>(simde__m128i a, simde__m128i count) {
 #endif
 }
 
-/** Rotates 16 bit lanes left by per lane counts, masking each count to 4 bits (vrlh). */
+/** Rotates 16 bit lanes left by per lane counts, masking each count to 0..15 (vrlh). */
 template <>
 inline simde__m128i RotateLeftLanes<u16>(simde__m128i a, simde__m128i count) {
 #if defined(__AVX512BW__) && defined(__AVX512VL__)
