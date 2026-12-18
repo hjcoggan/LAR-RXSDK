@@ -1328,6 +1328,71 @@ void TestConvertSaturate() {
   Check(std::memcmp(const_out, expected, 16) == 0, "vctuxs", "constant fold", case_no);
 }
 
+// The 5cdc6f839 flag helpers, copied verbatim as the legacy oracle for the live helpers.
+bool LegacyAnyLaneDiffers(simde__m128i wrapped, simde__m128i saturated) {
+  return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(wrapped, saturated)) != 0xFFFF;
+}
+
+template <u32 Bits, bool Signed>
+bool LegacyAddSaturating(simde__m128i a, simde__m128i b) {
+  if constexpr (Bits == 8) {
+    return LegacyAnyLaneDiffers(simde_mm_add_epi8(a, b),
+                                Signed ? simde_mm_adds_epi8(a, b) : simde_mm_adds_epu8(a, b));
+  } else if constexpr (Bits == 16) {
+    return LegacyAnyLaneDiffers(simde_mm_add_epi16(a, b),
+                                Signed ? simde_mm_adds_epi16(a, b) : simde_mm_adds_epu16(a, b));
+  } else if constexpr (Signed) {
+    const auto sum = simde_mm_add_epi32(a, b);
+    const auto overflow =
+        simde_mm_and_si128(simde_mm_xor_si128(a, sum), simde_mm_xor_si128(b, sum));
+    return simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0;
+  } else {
+    const auto sum = simde_mm_add_epi32(a, b);
+    return simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(simde_mm_max_epu32(a, sum), sum)) != 0xFFFF;
+  }
+}
+
+template <u32 Bits, bool Signed>
+bool LegacySubSaturating(simde__m128i a, simde__m128i b) {
+  if constexpr (Bits == 8) {
+    return LegacyAnyLaneDiffers(simde_mm_sub_epi8(a, b),
+                                Signed ? simde_mm_subs_epi8(a, b) : simde_mm_subs_epu8(a, b));
+  } else if constexpr (Bits == 16) {
+    return LegacyAnyLaneDiffers(simde_mm_sub_epi16(a, b),
+                                Signed ? simde_mm_subs_epi16(a, b) : simde_mm_subs_epu16(a, b));
+  } else if constexpr (Signed) {
+    const auto difference = simde_mm_sub_epi32(a, b);
+    const auto overflow =
+        simde_mm_and_si128(simde_mm_xor_si128(a, b), simde_mm_xor_si128(a, difference));
+    return simde_mm_movemask_ps(simde_mm_castsi128_ps(overflow)) != 0;
+  } else {
+    return simde_mm_movemask_epi8(simde_mm_cmpeq_epi32(simde_mm_max_epu32(a, b), a)) != 0xFFFF;
+  }
+}
+
+template <u32 SourceBits, bool SignedDest>
+bool LegacyPackSaturating(simde__m128i a, simde__m128i b) {
+  constexpr u32 kDestBits = SourceBits / 2;
+  constexpr u32 kRange = (1u << kDestBits) - 1;
+  constexpr u32 kLow = SignedDest ? (0u - (1u << (kDestBits - 1))) : 0u;
+  if constexpr (SourceBits == 16) {
+    const auto low = simde_mm_set1_epi16(static_cast<i16>(kLow));
+    const auto range = simde_mm_set1_epi16(static_cast<i16>(kRange));
+    const auto outside = simde_mm_or_si128(simde_mm_subs_epu16(simde_mm_sub_epi16(a, low), range),
+                                           simde_mm_subs_epu16(simde_mm_sub_epi16(b, low), range));
+    return simde_mm_movemask_epi8(simde_mm_cmpeq_epi8(outside, simde_mm_setzero_si128())) != 0xFFFF;
+  } else {
+    const auto low = simde_mm_set1_epi32(static_cast<i32>(kLow));
+    const auto range = simde_mm_set1_epi32(static_cast<i32>(kRange));
+    const auto first = simde_mm_sub_epi32(a, low);
+    const auto second = simde_mm_sub_epi32(b, low);
+    const auto inside =
+        simde_mm_and_si128(simde_mm_cmpeq_epi32(simde_mm_max_epu32(first, range), range),
+                           simde_mm_cmpeq_epi32(simde_mm_max_epu32(second, range), range));
+    return simde_mm_movemask_epi8(inside) != 0xFFFF;
+  }
+}
+
 template <typename T>
 void CheckSaturatingAdd(const VRegister& va, const VRegister& vb, int& case_no) {
   constexpr int kLanes = 16 / sizeof(T);
@@ -1366,7 +1431,7 @@ void CheckSaturatingAdd(const VRegister& va, const VRegister& vb, int& case_no) 
   }
   constexpr u32 kBits = sizeof(T) * 8;
   const bool legacy_sat =
-      IsAddSaturating<kBits, std::is_signed_v<T>>(vi_a, vi_b);
+      LegacyAddSaturating<kBits, std::is_signed_v<T>>(vi_a, vi_b);
   Check(std::memcmp(got, want, 16) == 0, "vadds", "scalar oracle", case_no);
   Check(sat == want_sat, "vadds", "saturation flag", case_no);
   Check(sat == legacy_sat, "vadds", "legacy flag", case_no);
@@ -1411,7 +1476,7 @@ void CheckSaturatingSub(const VRegister& va, const VRegister& vb, int& case_no) 
   }
   constexpr u32 kBits = sizeof(T) * 8;
   const bool legacy_sat =
-      IsSubSaturating<kBits, std::is_signed_v<T>>(vi_a, vi_b);
+      LegacySubSaturating<kBits, std::is_signed_v<T>>(vi_a, vi_b);
   Check(std::memcmp(got, want, 16) == 0, "vsubs", "scalar oracle", case_no);
   Check(sat == want_sat, "vsubs", "saturation flag", case_no);
   Check(sat == legacy_sat, "vsubs", "legacy flag", case_no);
@@ -1436,6 +1501,8 @@ void TestSaturatingAddSub() {
       MakeRegister(0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu),
       MakeRegister(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u),
       MakeRegister(0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x00000001u),
+      MakeRegister(0x10203040u, 0x50607080u, 0x01020304u, 0x05060708u),
+      MakeRegister(0x00100010u, 0x00200020u, 0x00300030u, 0x00400040u),
   };
   for (const VRegister& va : edges) {
     for (const VRegister& vb : edges) {
@@ -1505,7 +1572,7 @@ void CheckSaturatingPack(const VRegister& va, const VRegister& vb, int& case_no)
   }
   constexpr u32 kSourceBits = sizeof(From) * 8;
   const bool legacy_sat =
-      IsPackSaturating<kSourceBits, std::is_signed_v<To>>(vi_a, vi_b);
+      LegacyPackSaturating<kSourceBits, std::is_signed_v<To>>(vi_a, vi_b);
   Check(std::memcmp(got, want, 16) == 0, "vpks", "scalar oracle", case_no);
   Check(sat == want_sat, "vpks", "saturation flag", case_no);
   Check(sat == legacy_sat, "vpks", "legacy flag", case_no);
@@ -1527,6 +1594,8 @@ void TestSaturatingPacks() {
       MakeRegister(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u),
       MakeRegister(0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu, 0x7FFF7FFFu),
       MakeRegister(0x00FF00FFu, 0x00FF00FFu, 0x00FF00FFu, 0x00FF00FFu),
+      MakeRegister(0x10203040u, 0x50607080u, 0x01020304u, 0x05060708u),
+      MakeRegister(0x00100010u, 0x00200020u, 0x00300030u, 0x00400040u),
       MakeRegister(0x01000100u, 0x01000100u, 0x01000100u, 0x01000100u),
       MakeRegister(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u),
       MakeRegister(0x00010000u, 0x00010000u, 0x00010000u, 0x00010000u),

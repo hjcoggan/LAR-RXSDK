@@ -11,7 +11,9 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <set>
+#include <type_traits>
 #include <vector>
 
 #include "rex_test.h"
@@ -21,8 +23,6 @@
 #include "pack_d3d_cases.h"
 
 namespace {
-
-using BinaryFunction = bool (*)(simde__m128i, simde__m128i);
 
 #if defined(__SANITIZE_THREAD__)
 inline constexpr bool kThreadSanitized = true;
@@ -90,41 +90,112 @@ struct Mismatch {
   u32 y = 0;
   size_t position = 0;
   size_t operand = 0;
+  u32 got = 0;
+  u32 want = 0;
+  u32 got_flag = 0;
+  bool want_flag = false;
 };
 
-void CheckPairs(BinaryFunction check, u32 bits, bool is_signed, bool is_subtract) {
-  const std::vector<u32> values = OperandValues(bits);
-  const size_t elements = 128 / bits;
-  const i64 low = is_signed ? -(i64{1} << (bits - 1)) : 0;
-  const i64 high = is_signed ? (i64{1} << (bits - 1)) - 1 : (i64{1} << bits) - 1;
+template <typename T, bool Subtract>
+void CheckSaturatingAddSub() {
+  constexpr u32 kBits = sizeof(T) * 8;
+  constexpr bool kSigned = std::is_signed_v<T>;
+  constexpr i64 kLow = kSigned ? -(i64{1} << (kBits - 1)) : 0;
+  constexpr i64 kHigh = kSigned ? (i64{1} << (kBits - 1)) - 1 : (i64{1} << kBits) - 1;
+  constexpr size_t kElements = 128 / kBits;
+  const u32 mask = kBits == 32 ? 0xFFFFFFFFu : ((1u << kBits) - 1);
+  const std::vector<u32> values = OperandValues(kBits);
   Mismatch mismatch;
   for (const u32 x : values) {
     for (const u32 y : values) {
-      const i64 a = Widen(x, bits, is_signed);
-      const i64 b = Widen(y, bits, is_signed);
-      const i64 exact = is_subtract ? a - b : a + b;
-      const bool expected = exact < low || exact > high;
-      for (size_t position = 0; position < elements; ++position) {
+      const i64 a = Widen(x, kBits, kSigned);
+      const i64 b = Widen(y, kBits, kSigned);
+      const i64 exact = Subtract ? a - b : a + b;
+      const bool want_flag = exact < kLow || exact > kHigh;
+      const i64 clamped = exact < kLow ? kLow : exact > kHigh ? kHigh : exact;
+      const u32 pattern = static_cast<u32>(clamped) & mask;
+      for (size_t position = 0; position < kElements; ++position) {
         alignas(16) std::array<u8, 16> left{};
         alignas(16) std::array<u8, 16> right{};
-        std::memcpy(left.data() + position * (bits / 8), &x, bits / 8);
-        std::memcpy(right.data() + position * (bits / 8), &y, bits / 8);
-        const bool got =
-            check(simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(left.data())),
-                  simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(right.data())));
-        if (got != expected && !mismatch.found) {
-          mismatch = {true, x, y, position, 0};
+        alignas(16) std::array<u8, 16> want{};
+        std::memcpy(left.data() + position * (kBits / 8), &x, kBits / 8);
+        std::memcpy(right.data() + position * (kBits / 8), &y, kBits / 8);
+        std::memcpy(want.data() + position * (kBits / 8), &pattern, kBits / 8);
+        const simde__m128i va =
+            simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(left.data()));
+        const simde__m128i vb =
+            simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(right.data()));
+        u8 saturated = 0xA5;
+        simde__m128i result;
+        if constexpr (Subtract) {
+          result = rex::ppc::simd::SaturatingSub<T>(va, vb, saturated);
+        } else {
+          result = rex::ppc::simd::SaturatingAdd<T>(va, vb, saturated);
+        }
+        alignas(16) std::array<u8, 16> got{};
+        simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got.data()), result);
+        if ((std::memcmp(got.data(), want.data(), 16) != 0 ||
+             saturated != (want_flag ? 1 : 0)) &&
+            !mismatch.found) {
+          mismatch = {true, x, y, position, 0, pattern, pattern, saturated, want_flag};
         }
       }
     }
   }
-  CAPTURE(bits, is_signed, mismatch.x, mismatch.y, mismatch.position);
+  CAPTURE(kBits, kSigned, Subtract, mismatch.x, mismatch.y, mismatch.position, mismatch.got_flag,
+          mismatch.want_flag);
   REQUIRE_FALSE(mismatch.found);
 }
 
-void CheckPack(BinaryFunction check, u32 bits, bool is_signed_source, bool is_signed_dest) {
-  std::vector<u32> values = OperandValues(bits);
-  if (bits == 16) {
+template <typename T, bool Subtract>
+void CheckClearPair(u32 x, u32 y) {
+  constexpr u32 kBits = sizeof(T) * 8;
+  constexpr bool kSigned = std::is_signed_v<T>;
+  constexpr i64 kLow = kSigned ? -(i64{1} << (kBits - 1)) : 0;
+  constexpr i64 kHigh = kSigned ? (i64{1} << (kBits - 1)) - 1 : (i64{1} << kBits) - 1;
+  const u32 mask = kBits == 32 ? 0xFFFFFFFFu : ((1u << kBits) - 1);
+  x &= mask;
+  y &= mask;
+  const i64 a = Widen(x, kBits, kSigned);
+  const i64 b = Widen(y, kBits, kSigned);
+  const i64 exact = Subtract ? a - b : a + b;
+  REQUIRE(exact >= kLow);
+  REQUIRE(exact <= kHigh);
+  const u32 pattern = static_cast<u32>(exact) & mask;
+  alignas(16) std::array<u8, 16> left{};
+  alignas(16) std::array<u8, 16> right{};
+  alignas(16) std::array<u8, 16> want{};
+  for (size_t lane = 0; lane < 128 / kBits; ++lane) {
+    std::memcpy(left.data() + lane * (kBits / 8), &x, kBits / 8);
+    std::memcpy(right.data() + lane * (kBits / 8), &y, kBits / 8);
+    std::memcpy(want.data() + lane * (kBits / 8), &pattern, kBits / 8);
+  }
+  const simde__m128i va =
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(left.data()));
+  const simde__m128i vb =
+      simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(right.data()));
+  u8 saturated = 0xA5;
+  simde__m128i result;
+  if constexpr (Subtract) {
+    result = rex::ppc::simd::SaturatingSub<T>(va, vb, saturated);
+  } else {
+    result = rex::ppc::simd::SaturatingAdd<T>(va, vb, saturated);
+  }
+  alignas(16) std::array<u8, 16> got{};
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got.data()), result);
+  CAPTURE(kBits, Subtract, x, y, saturated);
+  REQUIRE(saturated == 0);
+  REQUIRE(std::memcmp(got.data(), want.data(), 16) == 0);
+}
+
+template <typename To, typename From>
+void CheckSaturatingPackLive() {
+  constexpr u32 kSourceBits = sizeof(From) * 8;
+  constexpr u32 kDestBits = sizeof(To) * 8;
+  constexpr bool kSignedSource = std::is_signed_v<From>;
+  constexpr bool kSignedDest = std::is_signed_v<To>;
+  std::vector<u32> values = OperandValues(kSourceBits);
+  if (kSourceBits == 16) {
     values =
         SweptValues(65536, 251, {0x0000, 0x007F, 0x0080, 0x00FF, 0x0100, 0x7FFF, 0x8000, 0xFFFF});
   } else {
@@ -134,81 +205,97 @@ void CheckPack(BinaryFunction check, u32 bits, bool is_signed_source, bool is_si
       values.push_back(v);
     }
   }
-  const u32 dest_bits = bits / 2;
-  const i64 low = is_signed_dest ? -(i64{1} << (dest_bits - 1)) : 0;
-  const i64 high = (i64{1} << dest_bits) - 1 - (is_signed_dest ? (i64{1} << (dest_bits - 1)) : 0);
-  const size_t elements = 128 / bits;
+  constexpr i64 kLow = kSignedDest ? -(i64{1} << (kDestBits - 1)) : 0;
+  constexpr i64 kHigh = kSignedDest ? (i64{1} << (kDestBits - 1)) - 1 : (i64{1} << kDestBits) - 1;
+  constexpr size_t kSourceElements = 128 / kSourceBits;
+  const u32 mask = kDestBits == 32 ? 0xFFFFFFFFu : ((1u << kDestBits) - 1);
   Mismatch mismatch;
   for (const u32 x : values) {
-    const i64 value = Widen(x, bits, is_signed_source);
-    const bool expected = value < low || value > high;
+    const i64 value = Widen(x, kSourceBits, kSignedSource);
+    const bool want_flag = value < kLow || value > kHigh;
+    const i64 clamped = value < kLow ? kLow : value > kHigh ? kHigh : value;
+    const u32 pattern = static_cast<u32>(clamped) & mask;
     for (size_t operand = 0; operand < 2; ++operand) {
-      for (size_t position = 0; position < elements; ++position) {
+      for (size_t position = 0; position < kSourceElements; ++position) {
         alignas(16) std::array<u8, 16> bytes[2] = {};
-        std::memcpy(bytes[operand].data() + position * (bits / 8), &x, bits / 8);
-        const bool got =
-            check(simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(bytes[0].data())),
-                  simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(bytes[1].data())));
-        if (got != expected && !mismatch.found) {
-          mismatch = {true, x, 0, position, operand};
+        alignas(16) std::array<u8, 16> want{};
+        std::memcpy(bytes[operand].data() + position * (kSourceBits / 8), &x,
+                    kSourceBits / 8);
+        const size_t dest_lane = operand * kSourceElements + position;
+        std::memcpy(want.data() + dest_lane * sizeof(To), &pattern, sizeof(To));
+        const simde__m128i va =
+            simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(bytes[0].data()));
+        const simde__m128i vb =
+            simde_mm_load_si128(reinterpret_cast<const simde__m128i*>(bytes[1].data()));
+        u8 saturated = 0xA5;
+        const simde__m128i result =
+            rex::ppc::simd::SaturatingPack<To, From>(va, vb, saturated);
+        alignas(16) std::array<u8, 16> got{};
+        simde_mm_store_si128(reinterpret_cast<simde__m128i*>(got.data()), result);
+        if ((std::memcmp(got.data(), want.data(), 16) != 0 ||
+             saturated != (want_flag ? 1 : 0)) &&
+            !mismatch.found) {
+          mismatch = {true, x, 0, position, operand, pattern, pattern, saturated, want_flag};
         }
       }
     }
   }
-  CAPTURE(bits, is_signed_source, is_signed_dest, mismatch.x, mismatch.operand, mismatch.position);
+  CAPTURE(kSourceBits, kDestBits, kSignedSource, kSignedDest, mismatch.x, mismatch.operand,
+          mismatch.position, mismatch.got_flag, mismatch.want_flag);
   REQUIRE_FALSE(mismatch.found);
 }
 
 }  // namespace
 
-REX_TEST_CASE("IsAddSaturating reports the clamped elements of the byte adds",
-              "[ppc][saturation]") {
-  CheckPairs(rex::ppc::simd::IsAddSaturating<8, true>, 8, true, false);
-  CheckPairs(rex::ppc::simd::IsAddSaturating<8, false>, 8, false, false);
+REX_TEST_CASE("SaturatingAdd matches the scalar oracle for every width", "[ppc][saturation]") {
+  CheckSaturatingAddSub<i8, false>();
+  CheckSaturatingAddSub<u8, false>();
+  CheckSaturatingAddSub<i16, false>();
+  CheckSaturatingAddSub<u16, false>();
+  CheckSaturatingAddSub<i32, false>();
+  CheckSaturatingAddSub<u32, false>();
 }
 
-REX_TEST_CASE("IsAddSaturating reports the clamped elements of the halfword adds",
-              "[ppc][saturation]") {
-  CheckPairs(rex::ppc::simd::IsAddSaturating<16, true>, 16, true, false);
-  CheckPairs(rex::ppc::simd::IsAddSaturating<16, false>, 16, false, false);
+REX_TEST_CASE("SaturatingSub matches the scalar oracle for every width", "[ppc][saturation]") {
+  CheckSaturatingAddSub<i8, true>();
+  CheckSaturatingAddSub<u8, true>();
+  CheckSaturatingAddSub<i16, true>();
+  CheckSaturatingAddSub<u16, true>();
+  CheckSaturatingAddSub<i32, true>();
+  CheckSaturatingAddSub<u32, true>();
 }
 
-REX_TEST_CASE("IsAddSaturating reports the clamped elements of the word adds",
+REX_TEST_CASE("Saturating helpers clear the flag for in-range 8 and 16 bit lanes",
               "[ppc][saturation]") {
-  CheckPairs(rex::ppc::simd::IsAddSaturating<32, true>, 32, true, false);
-  CheckPairs(rex::ppc::simd::IsAddSaturating<32, false>, 32, false, false);
+  CheckClearPair<i8, false>(0x10, 0x20);
+  CheckClearPair<i8, false>(0x7F, 0x00);
+  CheckClearPair<i8, false>(0x80, 0x7F);
+  CheckClearPair<u8, false>(0x10, 0x20);
+  CheckClearPair<u8, false>(0xF0, 0x0F);
+  CheckClearPair<i8, true>(0x10, 0x05);
+  CheckClearPair<i8, true>(0x80, 0x80);
+  CheckClearPair<i8, true>(0x7F, 0x7F);
+  CheckClearPair<u8, true>(0x20, 0x10);
+  CheckClearPair<u8, true>(0x00, 0x00);
+  CheckClearPair<i16, false>(0x1000, 0x2000);
+  CheckClearPair<i16, false>(0x7FFF, 0x0000);
+  CheckClearPair<i16, false>(0x8000, 0x7FFF);
+  CheckClearPair<u16, false>(0x1000, 0x2000);
+  CheckClearPair<u16, false>(0xF000, 0x0FFF);
+  CheckClearPair<i16, true>(0x1000, 0x0800);
+  CheckClearPair<i16, true>(0x8000, 0x8000);
+  CheckClearPair<i16, true>(0x7FFF, 0x7FFF);
+  CheckClearPair<u16, true>(0x3000, 0x1000);
+  CheckClearPair<u16, true>(0x0000, 0x0000);
 }
 
-REX_TEST_CASE("IsSubSaturating reports the clamped elements of the byte subtracts",
-              "[ppc][saturation]") {
-  CheckPairs(rex::ppc::simd::IsSubSaturating<8, true>, 8, true, true);
-  CheckPairs(rex::ppc::simd::IsSubSaturating<8, false>, 8, false, true);
-}
-
-REX_TEST_CASE("IsSubSaturating reports the clamped elements of the halfword subtracts",
-              "[ppc][saturation]") {
-  CheckPairs(rex::ppc::simd::IsSubSaturating<16, true>, 16, true, true);
-  CheckPairs(rex::ppc::simd::IsSubSaturating<16, false>, 16, false, true);
-}
-
-REX_TEST_CASE("IsSubSaturating reports the clamped elements of the word subtracts",
-              "[ppc][saturation]") {
-  CheckPairs(rex::ppc::simd::IsSubSaturating<32, true>, 32, true, true);
-  CheckPairs(rex::ppc::simd::IsSubSaturating<32, false>, 32, false, true);
-}
-
-REX_TEST_CASE("IsPackSaturating reports the clamped elements of the halfword packs",
-              "[ppc][saturation]") {
-  CheckPack(rex::ppc::simd::IsPackSaturating<16, false>, 16, false, false);
-  CheckPack(rex::ppc::simd::IsPackSaturating<16, false>, 16, true, false);
-  CheckPack(rex::ppc::simd::IsPackSaturating<16, true>, 16, true, true);
-}
-
-REX_TEST_CASE("IsPackSaturating reports the clamped elements of the word packs",
-              "[ppc][saturation]") {
-  CheckPack(rex::ppc::simd::IsPackSaturating<32, false>, 32, false, false);
-  CheckPack(rex::ppc::simd::IsPackSaturating<32, false>, 32, true, false);
-  CheckPack(rex::ppc::simd::IsPackSaturating<32, true>, 32, true, true);
+REX_TEST_CASE("SaturatingPack matches the scalar oracle for every pack", "[ppc][saturation]") {
+  CheckSaturatingPackLive<u8, u16>();
+  CheckSaturatingPackLive<u8, i16>();
+  CheckSaturatingPackLive<i8, i16>();
+  CheckSaturatingPackLive<u16, u32>();
+  CheckSaturatingPackLive<u16, i32>();
+  CheckSaturatingPackLive<i16, i32>();
 }
 
 REX_TEST_CASE("IsPackD3DSaturating matches the captured saturation of every pack format",
