@@ -904,14 +904,18 @@ endforeach ()
 # and SIMDe, so it also builds in a tree without Catch2 or the other thirdparty sources.
 add_executable(vmx-fast-path-test ppc/vmx_fast_path_test.cpp)
 target_include_directories(vmx-fast-path-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(vmx-fast-path-test PRIVATE simde)
+target_link_libraries(vmx-fast-path-test PRIVATE rexbase)
 rexglue_link_host_allocator(vmx-fast-path-test)
+set_target_properties(vmx-fast-path-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                                   $<TARGET_FILE_DIR:rexkernel>)
 add_test(NAME "unit.vmx_fast_path_test" COMMAND $<TARGET_FILE:vmx-fast-path-test>)
 
 add_executable(vmx-store-ordering-test ppc/vmx_store_ordering_test.cpp)
 target_include_directories(vmx-store-ordering-test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(vmx-store-ordering-test PRIVATE simde)
+target_link_libraries(vmx-store-ordering-test PRIVATE rexbase)
 rexglue_link_host_allocator(vmx-store-ordering-test)
+set_target_properties(vmx-store-ordering-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY
+                                                        $<TARGET_FILE_DIR:rexkernel>)
 add_test(NAME "unit.vmx_store_ordering_test" COMMAND $<TARGET_FILE:vmx-store-ordering-test>)
 
 include(Catch)
