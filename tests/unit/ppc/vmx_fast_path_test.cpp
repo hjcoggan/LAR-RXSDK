@@ -1370,6 +1370,7 @@ void CheckSaturatingAdd(const VRegister& va, const VRegister& vb, int& case_no) 
   Check(std::memcmp(got, want, 16) == 0, "vadds", "scalar oracle", case_no);
   Check(sat == want_sat, "vadds", "saturation flag", case_no);
   Check(sat == legacy_sat, "vadds", "legacy flag", case_no);
+  ++case_no;
 }
 
 template <typename T>
@@ -1414,6 +1415,7 @@ void CheckSaturatingSub(const VRegister& va, const VRegister& vb, int& case_no) 
   Check(std::memcmp(got, want, 16) == 0, "vsubs", "scalar oracle", case_no);
   Check(sat == want_sat, "vsubs", "saturation flag", case_no);
   Check(sat == legacy_sat, "vsubs", "legacy flag", case_no);
+  ++case_no;
 }
 
 void TestSaturatingAddSub() {
@@ -1507,6 +1509,7 @@ void CheckSaturatingPack(const VRegister& va, const VRegister& vb, int& case_no)
   Check(std::memcmp(got, want, 16) == 0, "vpks", "scalar oracle", case_no);
   Check(sat == want_sat, "vpks", "saturation flag", case_no);
   Check(sat == legacy_sat, "vpks", "legacy flag", case_no);
+  ++case_no;
 }
 
 void TestSaturatingPacks() {

@@ -994,9 +994,9 @@ inline simde__m128i SaturatingSub<i32>(simde__m128i a, simde__m128i b, u8& satur
 /** Saturating unsigned word subtract (vsubuws). */
 template <>
 inline simde__m128i SaturatingSub<u32>(simde__m128i a, simde__m128i b, u8& saturated) noexcept {
-  const simde__m128i subtrahend = simde_mm_min_epu32(a, b);
-  const simde__m128i result = simde_mm_sub_epi32(a, subtrahend);
-  saturated = detail::AnyLaneDiffers(subtrahend, a) ? 1 : 0;
+  const simde__m128i maximum = simde_mm_max_epu32(a, b);
+  const simde__m128i result = simde_mm_sub_epi32(maximum, b);
+  saturated = detail::AnyLaneDiffers(maximum, a) ? 1 : 0;
   return result;
 }
 
