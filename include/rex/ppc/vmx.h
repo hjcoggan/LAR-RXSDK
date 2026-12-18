@@ -723,25 +723,9 @@ inline void StoreVectorBytes(u8* host, const u8* bytes, u32 count) {
  *
  * @param host The host address of ea.
  */
-#if defined(__SSE2__)
-alignas(16) inline constexpr auto kStoreVectorLeftMask = [] {
-  std::array<std::array<u8, 16>, 16> masks{};
-  for (int offset = 0; offset < 16; ++offset) {
-    const int count = 16 - offset;
-    for (int lane = 0; lane < 16; ++lane) {
-      masks[offset][lane] = lane < count ? static_cast<u8>(0xFF) : static_cast<u8>(0);
-    }
-  }
-  return masks;
-}();
-#endif
-
 inline void StoreVectorLeft(u8* host, u32 ea, simde__m128i v) {
-#if defined(__SSE2__)
-  const u32 offset = ea & 0xF;
-  const simde__m128i mask = simde_mm_load_si128(
-      reinterpret_cast<const simde__m128i*>(kStoreVectorLeftMask[offset].data()));
-  simde_mm_maskmoveu_si128(ToGuestByteOrder(v), mask, reinterpret_cast<int8_t*>(host));
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  _mm_mask_storeu_epi8(host, static_cast<__mmask16>(0xFFFFu >> (ea & 0xF)), ToGuestByteOrder(v));
 #else
   alignas(16) u8 bytes[16];
   simde_mm_store_si128(reinterpret_cast<simde__m128i*>(bytes), ToGuestByteOrder(v));
