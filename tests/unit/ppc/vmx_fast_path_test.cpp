@@ -823,6 +823,48 @@ void TestStoreVectorLeft() {
   }
 }
 
+void LegacyStoreVectorRight(u8* host, u32 ea, simde__m128i v) {
+  alignas(16) u8 bytes[16];
+  simde_mm_store_si128(reinterpret_cast<simde__m128i*>(bytes), ToGuestByteOrder(v));
+  const u32 count = ea & 0xF;
+  LegacyStoreVectorBytes(host, bytes + 16 - count, count);
+}
+
+void TestStoreVectorRight() {
+  int case_no = 0;
+  auto check = [&](const VRegister& a, u32 ea) {
+    const simde__m128i v = Load(a.u8);
+    alignas(16) u8 got_buf[48], legacy_buf[48], scalar_buf[48];
+    for (int i = 0; i < 48; ++i) {
+      got_buf[i] = legacy_buf[i] = scalar_buf[i] = 0xA5;
+    }
+    u8* got_host = got_buf + 16;
+    u8* legacy_host = legacy_buf + 16;
+    u8* scalar_host = scalar_buf + 16;
+    StoreVectorRight(got_host, ea, v);
+    LegacyStoreVectorRight(legacy_host, ea, v);
+    const u32 count = ea & 0xF;
+    for (u32 i = 0; i < count; ++i) scalar_host[i] = a.u8[count - 1 - i];
+    Check(std::memcmp(got_buf, legacy_buf, 48) == 0, "storevectorright", "legacy oracle",
+          case_no);
+    Check(std::memcmp(got_buf, scalar_buf, 48) == 0, "storevectorright", "scalar oracle",
+          case_no);
+    ++case_no;
+  };
+  const VRegister patterns[] = {
+      {},
+      {{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}},
+      {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+  };
+  for (int count = 0; count < 16; ++count) {
+    for (const auto& a : patterns) check(a, static_cast<u32>(count) | 0x12345600u);
+    for (int i = 0; i < 1000; ++i) {
+      const VRegister a = RandomRegister();
+      check(a, static_cast<u32>(NextRandom() & ~0xFu) | static_cast<u32>(count));
+    }
+  }
+}
+
 simde__m128 LegacyConvertUnsigned(simde__m128i src1) {
   simde__m128i xmm1 = simde_mm_add_epi32(src1, simde_mm_set1_epi32(127));
   simde__m128i xmm0 = simde_mm_slli_epi32(src1, 31 - 8);
@@ -1223,6 +1265,7 @@ int main() {
   TestVmsum3();
   TestVmsum4();
   TestStoreVectorLeft();
+  TestStoreVectorRight();
   TestConvertUnsigned();
   TestFpscrCsrSync();
   TestPackD3D();

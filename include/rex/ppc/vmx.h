@@ -735,11 +735,32 @@ inline void StoreVectorLeft(u8* host, u32 ea, simde__m128i v) {
  *
  * @param host The host address of the start of that quadword.
  */
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+alignas(16) inline constexpr auto kStoreVectorRightShuffle = [] {
+  std::array<std::array<u8, 16>, 16> rows{};
+  for (int count = 0; count < 16; ++count) {
+    for (int lane = 0; lane < 16; ++lane) {
+      rows[count][lane] =
+          lane < count ? static_cast<u8>(count - 1 - lane) : static_cast<u8>(0x80);
+    }
+  }
+  return rows;
+}();
+#endif
+
 inline void StoreVectorRight(u8* host, u32 ea, simde__m128i v) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__)
+  const u32 count = ea & 0xF;
+  const simde__m128i shuffled = simde_mm_shuffle_epi8(
+      v, simde_mm_load_si128(
+             reinterpret_cast<const simde__m128i*>(kStoreVectorRightShuffle[count].data())));
+  _mm_mask_storeu_epi8(host, static_cast<__mmask16>(0xFFFFu >> (16 - count)), shuffled);
+#else
   alignas(16) u8 bytes[16];
   simde_mm_store_si128(reinterpret_cast<simde__m128i*>(bytes), ToGuestByteOrder(v));
   const u32 count = ea & 0xF;
   StoreVectorBytes(host, bytes + 16 - count, count);
+#endif
 }
 
 /**
