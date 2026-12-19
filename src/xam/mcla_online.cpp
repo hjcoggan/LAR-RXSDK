@@ -148,6 +148,12 @@ void OnlineClient::EnsureStarted() {
       // Only while the title has no socket registered, since a socket's virtual ip
       // and the peers it talks to belong to the server it was bound under.
       if (!sockets_by_port_.empty()) {
+        if (deferred_endpoint_ != endpoint) {
+          deferred_endpoint_ = endpoint;
+          REXXAM_INFO("[mcla-online] server changed to {}; connecting once the title closes its "
+                      "sockets",
+                      GetOnlineSettings().server.Get());
+        }
         return;
       }
       restart = true;
@@ -166,6 +172,7 @@ void OnlineClient::EnsureStarted() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     endpoint_ = endpoint;
+    deferred_endpoint_.clear();
     virtual_ip_ = 0;
     game_port_ = 0;
     server_online_ = false;

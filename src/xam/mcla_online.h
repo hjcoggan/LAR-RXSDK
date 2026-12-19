@@ -79,7 +79,8 @@ class OnlineClient {
   static uint32_t NowMs();
 
   // Starts the client, or connects it again when the server settings changed
-  // while no title socket is registered.
+  // while no title socket is registered. A change made while sockets are open
+  // waits for them to close and is logged once.
   void EnsureStarted();
   void Shutdown();
 
@@ -166,6 +167,7 @@ class OnlineClient {
   std::mutex start_mutex_;
   std::mutex mutex_;
   std::string endpoint_;  // the settings the running client connected with
+  std::string deferred_endpoint_;  // a changed server already logged as waiting for the sockets
   uintptr_t control_sock_ = ~uintptr_t(0);
   bool started_ = false;
   bool connection_checked_ = false;
