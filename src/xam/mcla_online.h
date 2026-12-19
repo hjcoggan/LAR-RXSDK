@@ -163,7 +163,9 @@ class OnlineClient {
   void SendQuery();
   bool SendRaw(const void* data, int len);
 
+  std::mutex start_mutex_;
   std::mutex mutex_;
+  std::string endpoint_;  // the settings the running client connected with
   uintptr_t control_sock_ = ~uintptr_t(0);
   bool started_ = false;
   bool connection_checked_ = false;

@@ -117,8 +117,18 @@ static void FillHeader(MsgHeader& h, MsgType type) {
   h.type = static_cast<uint8_t>(type);
 }
 
+#if REX_PLATFORM_WIN32
+// What the settings point the client at, to tell a change of server from none.
+static std::string ConfiguredEndpoint() {
+  return GetOnlineSettings().server.Get() + "|" + std::to_string(GetOnlineSettings().port.Get());
+}
+#endif
+
 void OnlineClient::EnsureStarted() {
 #if REX_PLATFORM_WIN32
+  // One start or restart at a time. Never taken while mutex_ is held.
+  std::lock_guard<std::mutex> start_lock(start_mutex_);
+  const std::string endpoint = ConfiguredEndpoint();
   // The first register goes out here, possibly before any socket has handed the
   // profile over (xam_net.cpp): without it the relay is told "Player", which a
   // server that checks nicks refuses.
@@ -127,11 +137,44 @@ void OnlineClient::EnsureStarted() {
     SetGamertag(profile.GetName().c_str());
     SetXuid(profile.GetXUID());
   }
+  bool restart = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (started_) {
-      return;
+      // The server setting changed: connect again.
+      if (endpoint == endpoint_) {
+        return;
+      }
+      // Only while the title has no socket registered, since a socket's virtual ip
+      // and the peers it talks to belong to the server it was bound under.
+      if (!sockets_by_port_.empty()) {
+        return;
+      }
+      restart = true;
+      if (server_online_) {
+        RegisterMsg bye{};
+        FillHeader(bye.hdr, MsgType::kUnregister);
+        bye.session.session_id = session_id_;
+        SendRaw(&bye, sizeof(bye));
+      }
     }
+  }
+  if (restart) {
+    Shutdown();  // joins the threads, which take mutex_
+    REXXAM_INFO("[mcla-online] restarting the client");
+  }
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    endpoint_ = endpoint;
+    virtual_ip_ = 0;
+    game_port_ = 0;
+    server_online_ = false;
+    connection_checked_ = false;
+    hosting_ = false;
+    advertise_as_host_ = true;
+    fallback_socket_ = nullptr;
+    sessions_.clear();
+    sessions_ready_ = false;
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
       REXXAM_ERROR("[mcla-online] control socket() failed: {}", WSAGetLastError());
