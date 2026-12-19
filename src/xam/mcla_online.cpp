@@ -8,6 +8,8 @@
 
 #include "xam/categories.h"
 #include "xam/socket_object.h"
+#include "xam/xam_state.h"
+#include <rex/xam/user_profile.h>
 
 #include <algorithm>
 #include <chrono>
@@ -117,6 +119,14 @@ static void FillHeader(MsgHeader& h, MsgType type) {
 
 void OnlineClient::EnsureStarted() {
 #if REX_PLATFORM_WIN32
+  // The first register goes out here, possibly before any socket has handed the
+  // profile over (xam_net.cpp): without it the relay is told "Player", which a
+  // server that checks nicks refuses.
+  if (XAMState* xam = FindCurrentXAM()) {
+    const UserProfile& profile = xam->GetUserProfile();
+    SetGamertag(profile.GetName().c_str());
+    SetXuid(profile.GetXUID());
+  }
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (started_) {
