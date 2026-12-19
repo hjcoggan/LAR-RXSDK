@@ -118,6 +118,10 @@ static void FillHeader(MsgHeader& h, MsgType type) {
 }
 
 #if REX_PLATFORM_WIN32
+// How long a server that never answered is left alone after a caller gave up on
+// it, before the next ask connects to it again.
+constexpr uint32_t kSilentRetryMs = 1000;
+
 // What the settings point the client at, to tell a change of server from none.
 static std::string ConfiguredEndpoint() {
   return GetOnlineSettings().server.Get() + "|" + std::to_string(GetOnlineSettings().port.Get());
@@ -141,14 +145,19 @@ void OnlineClient::EnsureStarted() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (started_) {
-      // The server setting changed: connect again.
-      if (endpoint == endpoint_) {
+      // The server setting changed, or this server never answered: connect again.
+      // A silent server waits kSilentRetryMs after a caller gave up on it, so a
+      // second guest thread asking right after does not wait out the timeout again.
+      const bool moved = endpoint != endpoint_;
+      const bool silent = connection_checked_ && !server_online_ &&
+                          NowMs() - gave_up_ms_ >= kSilentRetryMs;
+      if (!moved && !silent) {
         return;
       }
       // Only while the title has no socket registered, since a socket's virtual ip
       // and the peers it talks to belong to the server it was bound under.
       if (!sockets_by_port_.empty()) {
-        if (deferred_endpoint_ != endpoint) {
+        if (moved && deferred_endpoint_ != endpoint) {
           deferred_endpoint_ = endpoint;
           REXXAM_INFO("[mcla-online] server changed to {}; connecting once the title closes its "
                       "sockets",
@@ -173,6 +182,7 @@ void OnlineClient::EnsureStarted() {
     std::lock_guard<std::mutex> lock(mutex_);
     endpoint_ = endpoint;
     deferred_endpoint_.clear();
+    gave_up_ms_ = 0;
     virtual_ip_ = 0;
     game_port_ = 0;
     server_online_ = false;
@@ -673,6 +683,9 @@ uint32_t OnlineClient::startup_time_ms() {
 
 void OnlineClient::set_connection_checked(bool checked) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (checked && !connection_checked_ && !server_online_) {
+    gave_up_ms_ = NowMs();
+  }
   connection_checked_ = checked;
 }
 

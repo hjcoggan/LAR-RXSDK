@@ -78,9 +78,10 @@ class OnlineClient {
   // unsigned subtraction only.
   static uint32_t NowMs();
 
-  // Starts the client, or connects it again when the server settings changed
-  // while no title socket is registered. A change made while sockets are open
-  // waits for them to close and is logged once.
+  // Starts the client, or connects it again while no title socket is registered:
+  // when the server settings changed, or when the server never answered and a
+  // caller gave up on it (set_connection_checked) at least a second ago. A change
+  // made while sockets are open waits for them to close and is logged once.
   void EnsureStarted();
   void Shutdown();
 
@@ -173,6 +174,7 @@ class OnlineClient {
   bool connection_checked_ = false;
   bool server_online_ = false;
   uint32_t startup_time_ms_ = 0;
+  uint32_t gave_up_ms_ = 0;  // when a caller stopped waiting for a server that never answered
   uint64_t session_id_ = 0;
   uint32_t virtual_ip_ = 0;
   uint16_t game_port_ = 0;
