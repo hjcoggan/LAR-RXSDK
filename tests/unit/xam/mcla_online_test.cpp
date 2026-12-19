@@ -5,7 +5,8 @@
  * A stand-in relay on a loopback UDP port answers kRegister with kRegisterAck, as the real relay
  * does, and records what it receives. The tests point mcla_online.server at it and check when
  * OnlineClient::EnsureStarted connects again: after a change of server while the title has no
- * socket open, and not while it has one.
+ * socket open, not while it has one, and for a server that never answered only once a second has
+ * passed since a caller gave up on it.
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
@@ -234,6 +235,37 @@ REX_TEST_CASE("Online client: a change of server waits for the title's sockets t
   REQUIRE(WaitFor([&] { return b.Count(mo::MsgType::kRegister) > 0; }));
   REQUIRE(WaitFor([&] { return client.virtual_ip() == 0x0A000002; }));
   CHECK(a.Count(mo::MsgType::kUnregister) == 1);
+}
+
+REX_TEST_CASE("Online client: a silent server is asked again only a second after a caller gave up",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay silent(0x0A000003, false);
+  auto& client = OnlineClient::Get();
+
+  PointAt(silent);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return silent.Count(mo::MsgType::kRegister) == 1; }));
+  const uint32_t started_at = client.startup_time_ms();
+  // What xam_net.cpp does when its wait for the first ack runs out.
+  client.set_connection_checked(true);
+  REQUIRE_FALSE(client.server_online());
+
+  // A second guest thread asking right after gets the answer as it stands.
+  client.EnsureStarted();
+  std::this_thread::sleep_for(150ms);
+  CHECK(silent.Count(mo::MsgType::kRegister) == 1);
+  CHECK(client.startup_time_ms() == started_at);
+  CHECK(client.connection_checked());
+
+  // A second later the next ask connects again, to give the server a new chance.
+  std::this_thread::sleep_for(1000ms);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return silent.Count(mo::MsgType::kRegister) == 2; }));
+  CHECK(client.startup_time_ms() != started_at);
+  CHECK_FALSE(client.connection_checked());
+  // A server that never answered is not told the client left.
+  CHECK(silent.Count(mo::MsgType::kUnregister) == 0);
 }
 
 #endif  // REX_PLATFORM_WIN32
