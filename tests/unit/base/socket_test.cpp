@@ -166,8 +166,12 @@ REX_TEST_CASE("A peer that resets before accept leaves an invalid socket or a se
   Socket accepted = listener.Accept(reinterpret_cast<sockaddr*>(&peer), &peer_len);
   if (!accepted.IsValid()) {
     // macOS may refuse SO_NOSIGPIPE on a socket whose peer has already reset it.
-    CHECK(rex::platform::GetSocketError() != 0);
+    const u32 error = rex::platform::GetSocketError();
+    CAPTURE(error);
+    CHECK(error != 0);
+    SUCCEED("accept returned an invalid socket with an error");
     return;
   }
   CheckSendToClosedPeerFails(accepted);
+  SUCCEED("accept returned a valid socket whose send fails");
 }
