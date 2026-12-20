@@ -134,3 +134,40 @@ REX_TEST_CASE("A TCP send to a closed peer returns an error without a signal", "
     CheckSendToClosedPeerFails(accepted);
   }
 }
+
+REX_TEST_CASE("A peer that resets before accept leaves an invalid socket or a send error",
+              "[base][socket]") {
+  [[maybe_unused]] Winsock winsock;
+  Socket listener = Socket::Create(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  REQUIRE(listener.IsValid());
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  REQUIRE(listener.Bind(reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  REQUIRE(listener.Listen(1) == 0);
+  i32 address_len = sizeof(address);
+  REQUIRE(listener.GetLocalName(reinterpret_cast<sockaddr*>(&address), &address_len) == 0);
+
+  Socket client = Socket::Create(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  REQUIRE(client.IsValid());
+#if REX_PLATFORM_WIN32
+  LINGER reset{};
+#else
+  struct linger reset{};
+#endif
+  reset.l_onoff = 1;
+  reset.l_linger = 0;
+  REQUIRE(client.SetOption(SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+  REQUIRE(client.Connect(reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  client = Socket{};
+
+  sockaddr_in peer{};
+  i32 peer_len = sizeof(peer);
+  Socket accepted = listener.Accept(reinterpret_cast<sockaddr*>(&peer), &peer_len);
+  if (!accepted.IsValid()) {
+    // macOS may refuse SO_NOSIGPIPE on a socket whose peer has already reset it.
+    CHECK(rex::platform::GetSocketError() != 0);
+    return;
+  }
+  CheckSendToClosedPeerFails(accepted);
+}

@@ -93,7 +93,7 @@ REX_API int PollSockets(std::span<const SocketWait> sockets, std::span<SocketRea
  * @param alertable True when a queued user callback ends the wait.
  * @param timeout The longest wait, milliseconds::max() for no limit.
  * @return kSuccess when a socket may be ready or its event is set, kUserCallback, kTimeout or
- *         kFailed.
+ *         kFailed. A prepared event reported ready is reset before this returns on every system.
  */
 REX_API WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
                                std::chrono::milliseconds timeout);
