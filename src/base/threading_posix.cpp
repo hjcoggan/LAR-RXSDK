@@ -1906,13 +1906,26 @@ WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
     }
     fds.push_back({static_cast<int>(socket.handle), events, 0});
   }
+  std::vector<WaitHandle*> event_handles;
+  std::vector<size_t> event_indices;
   for (const SocketWait& socket : sockets) {
     const int event_fd = EventPollFD(socket.event);
     if (event_fd != -1 &&
         std::ranges::none_of(fds, [event_fd](const pollfd& fd) { return fd.fd == event_fd; })) {
+      event_indices.push_back(fds.size());
+      event_handles.push_back(socket.event);
       fds.push_back({event_fd, POLLIN, 0});
     }
   }
+  const auto clear_reported_events = [&fds, &event_handles, &event_indices] {
+    for (size_t i = 0; i < event_handles.size(); ++i) {
+      if (fds[event_indices[i]].revents != 0) {
+        if (auto* event = dynamic_cast<Event*>(event_handles[i])) {
+          event->Reset();
+        }
+      }
+    }
+  };
   const auto deadline = MakeDeadline(timeout);
   ScopedAlertableState alertable_state_guard(alertable);
 #if defined(__APPLE__)
@@ -1938,6 +1951,7 @@ WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
     const int ready = poll(fds.data(), fds.size(), poll_timeout);
     if (ready > 0 && std::any_of(fds.begin(), fds.begin() + socket_fds,
                                  [](const pollfd& fd) { return fd.revents != 0; })) {
+      clear_reported_events();
       return WaitResult::kSuccess;
     }
     if (ready < 0 && errno != EINTR) {
@@ -1982,6 +1996,9 @@ WaitResult WaitSockets(std::span<const SocketWait> sockets, bool alertable,
     if (errno != EINTR) {
       break;
     }
+  }
+  if (result == WaitResult::kSuccess) {
+    clear_reported_events();
   }
   pthread_sigmask(SIG_SETMASK, &saved, nullptr);
   return result;

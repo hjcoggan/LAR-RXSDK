@@ -109,7 +109,21 @@ constexpr i32 kSendFlags = 0;
 }  // namespace
 
 Socket Socket::Create(i32 family, i32 type, i32 protocol) {
-  return Socket(socket(family, type, protocol));
+  const int created = socket(family, type, protocol);
+  // macOS has no MSG_NOSIGNAL, so a socket that never calls Prepare must still
+  // not raise SIGPIPE when a peer closes.
+#if defined(SO_NOSIGPIPE)
+  if (created >= 0) {
+    const int enable = 1;
+    if (setsockopt(created, SOL_SOCKET, SO_NOSIGPIPE, &enable, sizeof(enable)) != 0) {
+      const int error = errno;
+      close(created);
+      errno = error;
+      return Socket(kInvalidSocket);
+    }
+  }
+#endif
+  return Socket(created);
 }
 
 i32 Socket::Connect(const sockaddr* name, i32 name_len) const {
@@ -135,6 +149,18 @@ Socket Socket::Accept(sockaddr* name, i32* name_len) const {
   socklen_t length = static_cast<socklen_t>(*name_len);
   const int accepted = accept(static_cast<int>(handle_), name, &length);
   *name_len = static_cast<i32>(length);
+  // Accepted sockets get the same protection as freshly created ones.
+#if defined(SO_NOSIGPIPE)
+  if (accepted >= 0) {
+    const int enable = 1;
+    if (setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &enable, sizeof(enable)) != 0) {
+      const int error = errno;
+      close(accepted);
+      errno = error;
+      return Socket(kInvalidSocket);
+    }
+  }
+#endif
   return Socket(accepted);
 }
 

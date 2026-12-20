@@ -79,3 +79,17 @@ REX_TEST_CASE("WaitSockets times out after the prepared event is reset", "[base]
   CHECK(rex::platform::WaitSockets({&wait, 1}, false, std::chrono::milliseconds(50)) ==
         rex::platform::WaitResult::kTimeout);
 }
+
+REX_TEST_CASE("WaitSockets clears a prepared event after it wakes", "[base][socket]") {
+  DatagramSocket datagram;
+  REQUIRE(datagram.handle != rex::platform::kInvalidSocket);
+  auto event = rex::platform::Event::CreateManualResetEvent(false);
+  REQUIRE(rex::platform::SocketPrepare(datagram.handle, event.get()) == 0);
+  event->Set();
+  const rex::platform::SocketWait wait{datagram.handle, event.get(),
+                                       rex::platform::SocketReady::kRead};
+  REQUIRE(rex::platform::WaitSockets({&wait, 1}, false, std::chrono::seconds(5)) ==
+          rex::platform::WaitResult::kSuccess);
+  CHECK(rex::platform::WaitSockets({&wait, 1}, false, std::chrono::milliseconds(50)) ==
+        rex::platform::WaitResult::kTimeout);
+}
