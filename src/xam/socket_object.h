@@ -177,8 +177,9 @@ struct SocketObject final : kernel::IXAMObject {
   /** True once the MCLA online client holds this socket in its port table. */
   std::atomic<bool> online_registered = false;
   /**
-   * Title-visible port of an online bind. It is the port the title asked for after a privileged
-   * retry or a failed host bind, 0 when the native bound port is what the title sees.
+   * Title-visible port of an online bind: the requested port, or the bound port when the title
+   * asked for port 0. A privileged retry or a failed bind keeps it; zero for offline sockets and
+   * before an online bind records one.
    */
   std::atomic<u16> guest_port{0};
   /** Guards relay_queue. */

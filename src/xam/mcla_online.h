@@ -90,7 +90,8 @@ class OnlineClient {
   // From bind(): register this instance as a peer (assigns a virtual ip) and
   // remember the match socket so relayed packets can be queued onto it.
   // explicit_port: the title asked for this port, not an ephemeral one (port 0).
-  void OnBind(SocketObject* match_socket, uint16_t port, bool explicit_port);
+  // bound: false when the host bind failed; a failed bind cannot take a live socket's port.
+  void OnBind(SocketObject* match_socket, uint16_t port, bool explicit_port, bool bound = true);
   void OnCloseSocket(SocketObject* socket);
 
   // The title's sockets are being shut down: forget every match socket so the

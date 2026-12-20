@@ -1281,16 +1281,27 @@ u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<
   }
 
   if (online) {
+    const u16 existing_port = socket->guest_port.load();
+    if (!bound && existing_port != 0) {
+      // A failed bind on a socket that already has a good port leaves its port and registration.
+      return 0;
+    }
     // A failed online bind is not an error for the title: the relay carries its traffic. The
     // title keeps the port it asked for after a privileged retry or failed host bind, so
     // getsockname, the relay registration, XNADDR and the session info all name that port.
-    const u16 port = requested_host_port != 0 ? static_cast<u16>(requested_host_port)
-                                              : (bound ? socket->GetBoundPort() : u16{0});
-    socket->guest_port.store(port);
+    const u16 port = bound ? (requested_host_port != 0
+                                  ? static_cast<u16>(requested_host_port)
+                                  : socket->GetBoundPort())
+                           : (requested_host_port != 0
+                                  ? static_cast<u16>(requested_host_port)
+                                  : u16{0});
+    if (port != 0) {
+      socket->guest_port.store(port);
+    }
     auto& client = OnlineClient::Get();
     PushGamertag(client);
     socket->online_registered = true;
-    client.OnBind(&*socket, port, requested_host_port != 0);
+    client.OnBind(&*socket, port, requested_host_port != 0, bound);
     return 0;
   }
 

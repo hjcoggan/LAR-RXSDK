@@ -2257,3 +2257,70 @@ REX_TEST_CASE("net: a closed socket wakes select and an overlapped receive shari
     CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
   });
 }
+
+REX_TEST_CASE("net: a failed second online bind keeps the first port and relay key",
+              "[kernel][net][online]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    OnlineTestRelay relay;
+    {
+      OnlineSettingsScope scope(relay.Address());
+      const auto nonlocal_address = [&c](u32 port) {
+        const u32 address = c.Alloc(16);
+        c.Store32(address, 0x00020000 | port);
+        c.Store32(address + 4, 0xC0000201);
+        return address;
+      };
+      const u32 socket = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(socket != kSocketError);
+      const u32 port = BindAny(c, socket);
+      REQUIRE(port != 0);
+      auto pinned =
+          c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(socket));
+      REQUIRE(pinned);
+      CHECK(pinned->guest_port.load() == port);
+
+      REQUIRE(c.XAM("NetDll_bind", {0, socket, nonlocal_address(999), 16}) == 0);
+      CHECK(PortOf(c, socket) == port);
+      CHECK(pinned->guest_port.load() == port);
+
+      const u32 failed = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(failed != kSocketError);
+      REQUIRE(c.XAM("NetDll_bind", {0, failed, nonlocal_address(port), 16}) == 0);
+      auto failed_pinned =
+          c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(failed));
+      REQUIRE(failed_pinned);
+      CHECK(failed_pinned->guest_port.load() == port);
+
+      Nonblocking(c, socket);
+      Nonblocking(c, failed);
+      REQUIRE(WaitUntil([&] { return relay.Registers() >= 1; }));
+      const u8 inner[] = {0x11, 0x22, 0x33};
+      REQUIRE(relay.SendRelayDeliver(0x0A0000AA, port, inner, sizeof(inner)));
+      const u32 buffer = c.Alloc(16);
+      const u32 from = c.Alloc(16);
+      const u32 from_len = c.Alloc(4);
+      c.Store32(from_len, 16);
+      u32 received = kSocketError;
+      REQUIRE(WaitUntil([&] {
+        received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len});
+        return received != kSocketError;
+      }, std::chrono::milliseconds(2000)));
+      CHECK(received == sizeof(inner));
+      CHECK((c.Load32(buffer) >> 8) == 0x112233);
+
+      const u32 other_buffer = c.Alloc(16);
+      const u32 other = c.XAM("NetDll_recvfrom", {0, failed, other_buffer, 16, 0, 0, 0});
+      const u32 other_error = c.XAM("NetDll_WSAGetLastError");
+      CHECK(other == kSocketError);
+      CHECK((other_error == kWSAEWOULDBLOCK || other_error == kWSAEINVAL));
+
+      pinned = {};
+      failed_pinned = {};
+      CHECK(c.XAM("NetDll_closesocket", {0, failed}) == 0);
+      CHECK(c.XAM("NetDll_closesocket", {0, socket}) == 0);
+    }
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}

@@ -450,17 +450,24 @@ void OnlineClient::Reprobe() {
   SendRegister(hosting_);
 }
 
-void OnlineClient::OnBind(SocketObject* match_socket, uint16_t port, bool explicit_port) {
+void OnlineClient::OnBind(SocketObject* match_socket, uint16_t port, bool explicit_port,
+                          bool bound) {
   EnsureStarted();
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto existing = sockets_by_port_.find(port);
+  if (!bound && existing != sockets_by_port_.end() && existing->second != match_socket) {
+    // A failed bind must not replace the live socket registered on this port.
+    return;
+  }
   sockets_by_port_[port] = match_socket;
-  if (port != 1000 && port != 1001) {
+  if (port != 1000 && port != 1001 &&
+      (bound || fallback_socket_ == nullptr || fallback_socket_ == match_socket)) {
     fallback_socket_ = match_socket;
   }
   // Advertised as the host port: the last port the title asked for. Sockets it opens on a port of the
   // system's choosing (it does so when a session starts) must not replace it: the title keeps its
   // own address from the first bind, and a host answers a joiner only when both agree on it.
-  if (port != 1001 && explicit_port && port != 0) {
+  if (port != 1001 && explicit_port) {
     game_port_ = port;
   }
   SendRegister(hosting_);
