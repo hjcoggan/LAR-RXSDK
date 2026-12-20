@@ -95,13 +95,36 @@ bool IsThreadWaitingOnObject(u32 system_thread_id) {
 #else
   std::ifstream file("/proc/self/task/" + std::to_string(system_thread_id) + "/syscall");
   long number = -1;
-  std::string futex_word;
-  std::string operation;
-  if (!(file >> number >> futex_word >> operation) || number != SYS_futex) {
+  std::string first;
+  std::string second;
+  if (!(file >> number >> first >> second)) {
     return false;
   }
-  const unsigned long op = std::stoul(operation, nullptr, 16);
-  return (op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET;
+  if (number == SYS_futex) {
+    const unsigned long op = std::stoul(second, nullptr, 16);
+    return (op & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET;
+  }
+#ifdef SYS_ppoll
+  if (number == SYS_ppoll) {
+    return true;
+  }
+#endif
+#ifdef SYS_poll
+  if (number == SYS_poll) {
+    return true;
+  }
+#endif
+#ifdef SYS_pselect6
+  if (number == SYS_pselect6) {
+    return true;
+  }
+#endif
+#ifdef SYS_select
+  if (number == SYS_select) {
+    return true;
+  }
+#endif
+  return false;
 #endif
 }
 

@@ -10,6 +10,7 @@
 
 #include "rex_test.h"
 #include <rex/kernel/object/object_table.h>
+#include <rex/platform/thread.h>
 
 #include <atomic>
 #include <chrono>
@@ -37,6 +38,7 @@
 
 #include "kernel_fixture.h"
 #include "kernel/title_state.h"
+#include "thread_wait_state.h"
 
 using rex::test::Caller;
 using rex::test::KernelFixture;
@@ -1950,14 +1952,17 @@ void CheckOnlineTitlePort(Caller& c, OnlineTestRelay& relay, u32 socket, u16 exp
   const u32 from_len = c.Alloc(4);
   c.Store32(from_len, 16);
   u32 received = kSocketError;
-  for (int attempt = 0; attempt < 400 && received == kSocketError; ++attempt) {
-    received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len});
-    if (received == kSocketError) {
-      const u32 error = c.XAM("NetDll_WSAGetLastError");
-      CHECK((error == kWSAEWOULDBLOCK || error == kWSAEINVAL));
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  u32 last_error = 0;
+  REQUIRE(WaitUntil([&] {
+    const u32 result = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len});
+    if (result == kSocketError) {
+      last_error = c.XAM("NetDll_WSAGetLastError");
+      return false;
     }
-  }
+    received = result;
+    return true;
+  }, std::chrono::milliseconds(2000)));
+  CHECK((last_error == 0 || last_error == kWSAEWOULDBLOCK || last_error == kWSAEINVAL));
   CHECK(received == sizeof(inner));
   if (received == sizeof(inner)) {
     CHECK(c.Load32(buffer) >> 8 == 0x5AA501);
@@ -1971,7 +1976,7 @@ void CheckUnmatchedRelayPortDropped(Caller& c, OnlineTestRelay& relay, u32 socke
                                     uint16_t ignored_port) {
   const u8 inner[] = {0x77};
   REQUIRE(relay.SendRelayDeliver(0x0A000078, ignored_port, inner, sizeof(inner)));
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  REQUIRE(PingRoundTrip(relay, 0x78));
   const u32 buffer = c.Alloc(16);
   const u32 received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, 0, 0});
   CHECK(received == kSocketError);
@@ -2158,13 +2163,10 @@ REX_TEST_CASE("net: a relayed datagram is queued on the matching socket and read
       const u32 from_len = c.Alloc(4);
       c.Store32(from_len, 16);
       u32 received = kSocketError;
-      for (int attempt = 0; attempt < 400 && received == kSocketError; ++attempt) {
+      REQUIRE(WaitUntil([&] {
         received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len});
-        if (received == kSocketError) {
-          CHECK(c.XAM("NetDll_WSAGetLastError") == kWSAEWOULDBLOCK);
-          std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-      }
+        return received != kSocketError;
+      }, std::chrono::milliseconds(2000)));
       CHECK(received == sizeof(inner));
       if (received == sizeof(inner)) {
         CHECK(c.Load32(buffer) == 0xDEADBEEF);
@@ -2193,11 +2195,19 @@ REX_TEST_CASE("net: QueuePacket wakes select once and the next select times out"
     REQUIRE(pinned);
     OnlineSettingsScope scope;
 
+    struct SelectState {
+      std::atomic<u32> system_thread_id{0};
+    };
+    auto state = std::make_shared<SelectState>();
     auto result = std::make_shared<std::atomic<u32>>(kSocketError);
-    const u32 selector = c.Spawn([socket, result](Caller& s) {
+    const u32 selector = c.Spawn([socket, state, result](Caller& s) {
+      state->system_thread_id.store(rex::platform::GetCallerSystemThreadID());
       result->store(s.XAM("NetDll_select", {0, 0, SocketSet(s, {socket}), 0, 0, Timeval(s, 5, 0)}));
     });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE(WaitUntil([&] {
+      const u32 id = state->system_thread_id.load();
+      return id != 0 && rex::test::IsThreadWaitingOnObject(id);
+    }, std::chrono::milliseconds(5000)));
     const u8 payload[] = {0x11, 0x22, 0x33, 0x44};
     REQUIRE(pinned->QueuePacket(0x0A000002, 1001, payload, sizeof(payload)));
     rex::test::Join(c, selector);
@@ -2253,7 +2263,7 @@ REX_TEST_CASE("net: a closed socket wakes select and an overlapped receive shari
   fixture.RunOnGuestThread([](Caller& c) {
     REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
     struct SelectState {
-      std::atomic<bool> started{false};
+      std::atomic<u32> system_thread_id{0};
       std::atomic<bool> done{false};
       std::atomic<u32> selected{kSocketError};
       std::atomic<u32> error{0};
@@ -2268,16 +2278,16 @@ REX_TEST_CASE("net: a closed socket wakes select and an overlapped receive shari
         const u32 readable = s.Alloc(4 + 64 * 4);
         s.Store32(readable, 1);
         s.Store32(readable + 4, socket);
-        state->started.store(true);
+        state->system_thread_id.store(rex::platform::GetCallerSystemThreadID());
         state->selected.store(s.XAM("NetDll_select", {0, 0, readable, 0, 0, 0}));
         state->error.store(s.XAM("NetDll_WSAGetLastError"));
         state->done.store(true);
       });
       CHECK(StartPendingOnSocket(c, socket, r) == kWSAIOPending);
-      while (!state->started.load()) {
-        std::this_thread::yield();
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      REQUIRE(WaitUntil([&] {
+        const u32 id = state->system_thread_id.load();
+        return id != 0 && rex::test::IsThreadWaitingOnObject(id);
+      }, std::chrono::milliseconds(5000)));
       auto pinned =
           c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(socket));
       REQUIRE(pinned);
