@@ -200,7 +200,6 @@ constexpr std::string_view kGameUserContentDirName = "profile";
 constexpr std::string_view kGameContentBackupDirName = "Backups";
 
 constexpr std::string_view kBackupMarkerSuffix = ".inprogress";
-constexpr std::string_view kDeletedBackupSuffix = ".deleted";
 
 // Records the directory name the content root is currently keyed under, so a later profile rename
 // knows what to move.
@@ -212,8 +211,7 @@ constexpr std::string_view kProfileXuidFileName = "profile.xuid";
 // Package path:  content_root/xuid/title_id/content_type/name
 // Backup path:   content_root/xuid/title_id/Backups/content_type/name
 constexpr std::string_view kReplacedBackupSuffix = ".replaced";
-constexpr std::string_view kStagingBackupSuffix = ".staging";
-constexpr std::string_view kRestoringBackupSuffix = ".restoring";
+constexpr std::string_view kDeletingDirName = ".deleting";
 
 std::filesystem::path BackupPathFor(const std::filesystem::path& package_path) {
   const std::filesystem::path type_dir = package_path.parent_path();
@@ -231,198 +229,98 @@ std::filesystem::path BackupMarkerFor(std::filesystem::path backup_path) {
   return backup_path;
 }
 
-std::filesystem::path DeletedBackupMarkerFor(std::filesystem::path backup_path) {
-  backup_path += kDeletedBackupSuffix;
-  return backup_path;
-}
-
 std::filesystem::path ReplacedBackupPathFor(std::filesystem::path backup_path) {
   backup_path += kReplacedBackupSuffix;
   return backup_path;
 }
 
-std::filesystem::path StagingBackupPathFor(std::filesystem::path backup_path) {
-  backup_path += kStagingBackupSuffix;
-  return backup_path;
+std::filesystem::path DeletingRootFor(const std::filesystem::path& package_path) {
+  const std::filesystem::path type_dir = package_path.parent_path();
+  if (package_path.filename().empty() || type_dir.filename().empty()) {
+    return {};
+  }
+  return type_dir.parent_path() / kGameContentBackupDirName / kDeletingDirName /
+         type_dir.filename();
 }
 
-std::filesystem::path RestoringBackupPathFor(std::filesystem::path backup_path) {
-  backup_path += kRestoringBackupSuffix;
-  return backup_path;
+std::filesystem::path DeletingPathFor(const std::filesystem::path& package_path,
+                                      std::string_view kind) {
+  const std::filesystem::path root = DeletingRootFor(package_path);
+  if (root.empty()) {
+    return {};
+  }
+  return root / rex::string::to_path(kind) / package_path.filename();
 }
 
 bool IsThumbnailName(const std::filesystem::path& path) {
   return rex::string::PathToUTF8(path.filename()) == std::string(detail::kThumbnailFileName);
 }
 
-bool IsTemporaryBackupName(std::string_view name) {
-  return name.ends_with(kBackupMarkerSuffix) || name.ends_with(kDeletedBackupSuffix) ||
-         name.ends_with(kReplacedBackupSuffix) || name.ends_with(kStagingBackupSuffix) ||
-         name.ends_with(kRestoringBackupSuffix);
-}
+enum class SaveContentsState { kEmpty, kPresent, kUnknown };
 
-bool HasSaveContents(const std::filesystem::path& package_path) {
+// Three-way: proven empty, content present, or unknown on a listing/size error. An unknown state
+// is treated as having contents so an error never turns a save into "empty".
+SaveContentsState SaveContentsOf(const std::filesystem::path& path) {
+  if (detail::KeptCopyTestFault("save:force_unknown")) {
+    return SaveContentsState::kUnknown;
+  }
   std::error_code ec;
-  if (!std::filesystem::exists(package_path, ec) || ec) {
-    return false;
+  const bool exists = std::filesystem::exists(path, ec);
+  if (ec) {
+    return SaveContentsState::kUnknown;
   }
-  if (std::filesystem::is_regular_file(package_path, ec) && !ec) {
-    if (IsThumbnailName(package_path)) {
-      return false;
+  if (!exists) {
+    return SaveContentsState::kEmpty;
+  }
+  ec.clear();
+  if (std::filesystem::is_regular_file(path, ec) && !ec) {
+    if (IsThumbnailName(path)) {
+      return SaveContentsState::kEmpty;
     }
-    const auto size = std::filesystem::file_size(package_path, ec);
-    return !ec && size > 0;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) {
+      return SaveContentsState::kUnknown;
+    }
+    return size > 0 ? SaveContentsState::kPresent : SaveContentsState::kEmpty;
   }
-  if (!std::filesystem::is_directory(package_path, ec) || ec) {
-    return false;
+  if (ec) {
+    return SaveContentsState::kUnknown;
   }
-  std::filesystem::recursive_directory_iterator it(
-      package_path, std::filesystem::directory_options::skip_permission_denied, ec);
+  ec.clear();
+  if (!std::filesystem::is_directory(path, ec) || ec) {
+    return ec ? SaveContentsState::kUnknown : SaveContentsState::kPresent;
+  }
+  std::filesystem::recursive_directory_iterator it(path, std::filesystem::directory_options::none,
+                                                   ec);
   const std::filesystem::recursive_directory_iterator end;
   if (ec) {
-    return false;
+    return SaveContentsState::kUnknown;
   }
   while (it != end) {
     std::error_code type_ec;
     if (it->is_regular_file(type_ec) && !type_ec) {
       if (!IsThumbnailName(it->path())) {
         const auto size = it->file_size(type_ec);
-        if (!type_ec && size > 0) {
-          return true;
+        if (type_ec) {
+          return SaveContentsState::kUnknown;
+        }
+        if (size > 0) {
+          return SaveContentsState::kPresent;
         }
       }
+    } else if (type_ec) {
+      return SaveContentsState::kUnknown;
     }
     it.increment(ec);
     if (ec) {
-      return false;
+      return SaveContentsState::kUnknown;
     }
   }
-  return false;
+  return SaveContentsState::kEmpty;
 }
 
-bool IsReadOnlyPath(const std::filesystem::path& path) {
-#if defined(_WIN32)
-  const DWORD attributes = GetFileAttributesW(path.c_str());
-  if (attributes == INVALID_FILE_ATTRIBUTES) {
-    return true;
-  }
-  return (attributes & FILE_ATTRIBUTE_READONLY) != 0;
-#else
-  std::error_code ec;
-  const auto permissions = std::filesystem::status(path, ec).permissions();
-  if (ec) {
-    return true;
-  }
-  return (permissions & std::filesystem::perms::owner_write) == std::filesystem::perms::none;
-#endif
-}
-
-bool IsReadOnlyCopy(const std::filesystem::path& backup_path) {
-  std::error_code ec;
-  if (!std::filesystem::exists(backup_path, ec) || ec) {
-    return false;
-  }
-#if defined(_WIN32)
-  // Folder READONLY attributes do not stop a folder rename or deletion. Only files count.
-  if (std::filesystem::is_regular_file(backup_path, ec) && !ec) {
-    return IsReadOnlyPath(backup_path);
-  }
-  if (!std::filesystem::is_directory(backup_path, ec) || ec) {
-    return false;
-  }
-  std::filesystem::recursive_directory_iterator it(
-      backup_path, std::filesystem::directory_options::skip_permission_denied, ec);
-  const std::filesystem::recursive_directory_iterator end;
-  if (ec) {
-    return true;
-  }
-  while (it != end) {
-    std::error_code type_ec;
-    if (it->is_regular_file(type_ec) && !type_ec && IsReadOnlyPath(it->path())) {
-      return true;
-    }
-    it.increment(ec);
-    if (ec) {
-      return true;
-    }
-  }
-  return false;
-#else
-  if (IsReadOnlyPath(backup_path)) {
-    return true;
-  }
-  if (!std::filesystem::is_directory(backup_path, ec) || ec) {
-    return false;
-  }
-  std::filesystem::recursive_directory_iterator it(
-      backup_path, std::filesystem::directory_options::skip_permission_denied, ec);
-  const std::filesystem::recursive_directory_iterator end;
-  if (ec) {
-    return true;
-  }
-  while (it != end) {
-    if (IsReadOnlyPath(it->path())) {
-      return true;
-    }
-    it.increment(ec);
-    if (ec) {
-      return true;
-    }
-  }
-  return false;
-#endif
-}
-
-bool CopyPackageContents(const std::filesystem::path& from, const std::filesystem::path& to,
-                         std::error_code& ec) {
-  ec.clear();
-  std::filesystem::create_directories(to, ec);
-  if (ec) {
-    return false;
-  }
-  std::filesystem::directory_iterator it(from, ec);
-  const std::filesystem::directory_iterator end;
-  if (ec) {
-    return false;
-  }
-  while (it != end) {
-    std::error_code copy_ec;
-    std::filesystem::copy(it->path(), to / it->path().filename(),
-                          std::filesystem::copy_options::recursive |
-                              std::filesystem::copy_options::overwrite_existing,
-                          copy_ec);
-    if (copy_ec) {
-      ec = copy_ec;
-      return false;
-    }
-    it.increment(ec);
-    if (ec) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool RemoveDeletedMarker(const std::filesystem::path& backup_path) {
-  const std::filesystem::path marker = DeletedBackupMarkerFor(backup_path);
-  std::error_code ec;
-  std::filesystem::remove(marker, ec);
-  std::error_code exists_ec;
-  const bool still_exists = std::filesystem::exists(marker, exists_ec);
-  return !ec && !exists_ec && !still_exists;
-}
-
-bool WriteDeletedMarker(const std::filesystem::path& backup_path) {
-  const std::filesystem::path marker = DeletedBackupMarkerFor(backup_path);
-  if (!platform::WriteHostFile(marker, std::string_view{"deleted\n"})) {
-    return false;
-  }
-  std::error_code ec;
-  if (!std::filesystem::is_regular_file(marker, ec) || ec) {
-    return false;
-  }
-  const auto size = std::filesystem::file_size(marker, ec);
-  return !ec && size > 0;
+bool HasSaveContents(const std::filesystem::path& path) {
+  return SaveContentsOf(path) != SaveContentsState::kEmpty;
 }
 
 void CleanupBackupMarker(const std::filesystem::path& backup_path) {
@@ -439,18 +337,21 @@ void CleanupBackupMarker(const std::filesystem::path& backup_path) {
   }
 }
 
-void CleanupDeletedMarker(const std::filesystem::path& backup_path, bool warn) {
-  const std::filesystem::path marker = DeletedBackupMarkerFor(backup_path);
-  std::error_code ec;
-  if (!std::filesystem::exists(marker, ec) || ec) {
+void CleanupEmptyDeletingDirs(const std::filesystem::path& package_path) {
+  const std::filesystem::path root = DeletingRootFor(package_path);
+  if (root.empty()) {
     return;
   }
+  std::error_code ec;
+  std::filesystem::remove(root / "copy", ec);
   ec.clear();
-  std::filesystem::remove(marker, ec);
-  if (warn && ec) {
-    ContentLogWarn("content: could not remove deleted-copy marker '{}': {}",
-                   rex::string::PathToUTF8(marker), ec.message());
-  }
+  std::filesystem::remove(root / "copy-aside", ec);
+  ec.clear();
+  std::filesystem::remove(root / "save", ec);
+  ec.clear();
+  std::filesystem::remove(root, ec);
+  ec.clear();
+  std::filesystem::remove(root.parent_path(), ec);
 }
 
 // The folders above a package that hold a title are named with 8 hex digits.
@@ -479,175 +380,31 @@ std::vector<std::filesystem::path> Subdirectories(const std::filesystem::path& d
   return result;
 }
 
-// Promotes a complete `.replaced` copy back to an empty slot, and drops temporary copies.
-void PrepareBackupDirectory(const std::filesystem::path& type_dir) {
-  for (const std::filesystem::path& entry : Subdirectories(type_dir)) {
-    const std::string name = rex::string::PathToUTF8(entry.filename());
-    if (!name.ends_with(kReplacedBackupSuffix) || name.size() <= kReplacedBackupSuffix.size()) {
-      continue;
-    }
-    const std::string base = name.substr(0, name.size() - kReplacedBackupSuffix.size());
-    const std::filesystem::path slot = type_dir / rex::string::to_path(base);
-    std::error_code exists_ec;
-    const bool slot_exists = std::filesystem::exists(slot, exists_ec);
-    if (exists_ec) {
-      ContentLogWarn("content: could not check kept copy slot '{}': {}",
-                     rex::string::PathToUTF8(slot), exists_ec.message());
-      continue;
-    }
-    if (!slot_exists && HasSaveContents(entry)) {
-      std::error_code rename_ec;
-      std::filesystem::rename(entry, slot, rename_ec);
-      if (rename_ec) {
-        ContentLogWarn("content: could not put replaced kept copy '{}' back in its slot: {}",
-                       rex::string::PathToUTF8(entry), rename_ec.message());
-      }
-    } else {
-      std::error_code remove_ec;
-      std::filesystem::remove_all(entry, remove_ec);
-      if (remove_ec) {
-        ContentLogWarn("content: could not remove replaced kept copy '{}': {}",
-                       rex::string::PathToUTF8(entry), remove_ec.message());
-      }
-    }
-  }
-  for (const std::filesystem::path& entry : Subdirectories(type_dir)) {
-    const std::string name = rex::string::PathToUTF8(entry.filename());
-    if (!name.ends_with(kStagingBackupSuffix) && !name.ends_with(kRestoringBackupSuffix)) {
-      continue;
-    }
-    std::error_code remove_ec;
-    std::filesystem::remove_all(entry, remove_ec);
-    if (remove_ec) {
-      ContentLogWarn("content: could not remove unfinished kept copy '{}': {}",
-                     rex::string::PathToUTF8(entry), remove_ec.message());
-    }
-  }
-}
-
-void RestoreInterruptedSave(const std::filesystem::path& backup_path,
-                            const std::filesystem::path& package_path) {
-  const std::string name = rex::string::PathToUTF8(package_path.filename());
+void CleanupDeletingTrash(const std::filesystem::path& backup_dir) {
+  const std::filesystem::path trash = backup_dir / kDeletingDirName;
   std::error_code ec;
-  const bool save_exists = std::filesystem::exists(package_path, ec);
+  std::filesystem::directory_iterator it(trash, ec);
+  const std::filesystem::directory_iterator end;
   if (ec) {
-    ContentLogWarn("content: could not check saved game '{}': {}", name, ec.message());
     return;
   }
-  if (save_exists) {
-    if (HasSaveContents(package_path)) {
-      // A save with data is never replaced, whatever markers or copies are beside it.
-      CleanupBackupMarker(backup_path);
-      std::error_code backup_ec;
-      if (!std::filesystem::exists(backup_path, backup_ec) && !backup_ec) {
-        CleanupDeletedMarker(backup_path, true);
-      }
-      return;
-    }
-    // An empty package folder counts as missing, as CreateContent makes one before the title
-    // writes anything.
+  while (it != end) {
     std::error_code remove_ec;
-    std::filesystem::remove_all(package_path, remove_ec);
-    std::error_code exists_ec;
-    const bool still_exists = std::filesystem::exists(package_path, exists_ec);
-    if (remove_ec || exists_ec || still_exists) {
-      ContentLogWarn(
-          "content: empty saved game folder '{}' could not be removed; keeping its "
-          "saved copy in place",
-          name);
-      return;
-    }
-  }
-  const std::filesystem::path deleted_marker = DeletedBackupMarkerFor(backup_path);
-  std::error_code deleted_ec;
-  const bool deleted = std::filesystem::exists(deleted_marker, deleted_ec);
-  if (deleted_ec) {
-    ContentLogWarn("content: could not check deleted-copy marker '{}': {}",
-                   rex::string::PathToUTF8(deleted_marker), deleted_ec.message());
-    return;
-  }
-  if (deleted) {
-    // A deleted save's kept copy must never come back on its own; retry its removal if possible.
-    std::error_code cleanup_ec;
-    std::filesystem::remove_all(backup_path, cleanup_ec);
-    CleanupBackupMarker(backup_path);
-    std::error_code exists_ec;
-    const bool still_exists = std::filesystem::exists(backup_path, exists_ec);
-    if (!cleanup_ec && !still_exists && !exists_ec) {
-      CleanupDeletedMarker(backup_path, true);
-    } else {
-      ContentLogWarn(
-          "content: deleted kept copy '{}' could not be removed; leaving it marked deleted",
-          rex::string::PathToUTF8(backup_path));
-    }
-    return;
-  }
-  if (!HasSaveContents(backup_path)) {
-    ContentLogWarn(
-        "content: kept copy '{}' of saved game '{}' has no save contents; not restoring it",
-        rex::string::PathToUTF8(backup_path), name);
-    CleanupBackupMarker(backup_path);
-    return;
-  }
-  ec.clear();
-  std::filesystem::create_directories(package_path.parent_path(), ec);
-  if (ec) {
-    ContentLogError("content: could not create the folder for saved game '{}': {}", name,
-                    ec.message());
-    return;
-  }
-  (void)detail::KeptCopyTestFault("restore:before_rename");
-  bool restored = false;
-  std::error_code rename_ec;
-  if (!detail::KeptCopyTestFault("restore:fail_rename")) {
-    std::filesystem::rename(backup_path, package_path, rename_ec);
-    restored = !rename_ec;
-  }
-  if (!restored) {
-    (void)detail::KeptCopyTestFault("restore:before_copy");
-    const std::filesystem::path staging = RestoringBackupPathFor(backup_path);
-    std::error_code clear_ec;
-    std::filesystem::remove_all(staging, clear_ec);
-    std::error_code staging_ec;
-    const bool staging_exists = std::filesystem::exists(staging, staging_ec);
-    bool copied = false;
-    if (!staging_ec && !staging_exists && !detail::KeptCopyTestFault("restore:fail_copy")) {
-      std::error_code copy_ec;
-      copied = CopyPackageContents(backup_path, staging, copy_ec) && HasSaveContents(staging);
-      if (!copied) {
-        std::error_code cleanup_ec;
-        std::filesystem::remove_all(staging, cleanup_ec);
-      }
-    }
-    if (copied) {
-      (void)detail::KeptCopyTestFault("restore:after_copy");
-      std::error_code install_ec;
-      std::filesystem::rename(staging, package_path, install_ec);
-      if (!install_ec) {
-        restored = true;
-      } else {
-        std::error_code cleanup_ec;
-        std::filesystem::remove_all(staging, cleanup_ec);
-      }
-    }
-    if (!restored) {
-      ContentLogError("content: could not put back saved game '{}' from '{}': {}", name,
-                      rex::string::PathToUTF8(backup_path),
-                      rename_ec ? rename_ec.message() : "copy failed");
-      return;
-    }
-    std::error_code remove_ec;
-    std::filesystem::remove_all(backup_path, remove_ec);
+    std::filesystem::remove_all(it->path(), remove_ec);
     if (remove_ec) {
-      ContentLogWarn("content: copied kept copy '{}' of saved game '{}' could not be removed: {}",
-                     rex::string::PathToUTF8(backup_path), name, remove_ec.message());
+      ContentLogWarn("content: could not clean deleted-save trash '{}': {}",
+                     rex::string::PathToUTF8(it->path()), remove_ec.message());
+    }
+    it.increment(ec);
+    if (ec) {
+      return;
     }
   }
-  CleanupBackupMarker(backup_path);
-  ContentLogWarn("content: saved game '{}' was missing; its kept copy is back", name);
+  std::error_code remove_ec;
+  std::filesystem::remove(trash, remove_ec);
 }
 
-void CleanupOrphanBackupEntries(const std::filesystem::path& type_dir) {
+void CleanupBackupMarkers(const std::filesystem::path& type_dir) {
   std::error_code ec;
   std::filesystem::directory_iterator it(type_dir, ec);
   const std::filesystem::directory_iterator end;
@@ -656,41 +413,184 @@ void CleanupOrphanBackupEntries(const std::filesystem::path& type_dir) {
   }
   while (it != end) {
     std::error_code type_ec;
-    const bool directory = it->is_directory(type_ec);
-    if (type_ec) {
-      it.increment(ec);
-      if (ec) {
-        return;
+    if (it->is_regular_file(type_ec) && !type_ec) {
+      const std::string name = rex::string::PathToUTF8(it->path().filename());
+      if (name.size() > kBackupMarkerSuffix.size() && name.ends_with(kBackupMarkerSuffix)) {
+        CleanupBackupMarker(type_dir / rex::string::to_path(name.substr(
+                                           0, name.size() - kBackupMarkerSuffix.size())));
       }
-      continue;
-    }
-    if (!directory) {
-      const std::string file_name = rex::string::PathToUTF8(it->path().filename());
-      auto cleanup_if_orphan = [&](std::string_view suffix, bool warn) {
-        if (file_name.size() <= suffix.size() || !file_name.ends_with(suffix)) {
-          return;
-        }
-        const std::filesystem::path backup_path =
-            type_dir / rex::string::to_path(file_name.substr(0, file_name.size() - suffix.size()));
-        std::error_code exists_ec;
-        const bool backup_exists = std::filesystem::exists(backup_path, exists_ec);
-        if (exists_ec || backup_exists) {
-          return;
-        }
-        if (suffix == kBackupMarkerSuffix) {
-          CleanupBackupMarker(backup_path);
-        } else {
-          CleanupDeletedMarker(backup_path, warn);
-        }
-      };
-      cleanup_if_orphan(kBackupMarkerSuffix, true);
-      cleanup_if_orphan(kDeletedBackupSuffix, true);
     }
     it.increment(ec);
     if (ec) {
       return;
     }
   }
+}
+
+void RestoreInterruptedSavesInTypeDir(const std::filesystem::path& type_dir) {
+  const std::filesystem::path title_dir = type_dir.parent_path().parent_path();
+  const std::filesystem::path package_dir = title_dir / type_dir.filename();
+  std::vector<std::string> names;
+  for (const std::filesystem::path& entry : Subdirectories(type_dir)) {
+    const std::string name = rex::string::PathToUTF8(entry.filename());
+    if (name.size() > kBackupMarkerSuffix.size() && name.ends_with(kBackupMarkerSuffix)) {
+      continue;  // an old marker directory is not a package name
+    }
+    if (name.size() > kReplacedBackupSuffix.size() && name.ends_with(kReplacedBackupSuffix)) {
+      names.push_back(name.substr(0, name.size() - kReplacedBackupSuffix.size()));
+    } else {
+      names.push_back(name);
+    }
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+
+  for (const std::string& name : names) {
+    const std::filesystem::path package_path = package_dir / rex::string::to_path(name);
+    const std::filesystem::path slot = type_dir / rex::string::to_path(name);
+    const std::filesystem::path aside = ReplacedBackupPathFor(slot);
+    const SaveContentsState slot_state = SaveContentsOf(slot);
+    const SaveContentsState aside_state = SaveContentsOf(aside);
+
+    std::filesystem::path source;
+    if (slot_state != SaveContentsState::kEmpty) {
+      source = slot;
+      std::error_code aside_ec;
+      if (std::filesystem::exists(aside, aside_ec) && !aside_ec) {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(aside, remove_ec);
+        if (remove_ec) {
+          ContentLogWarn("content: could not remove old kept copy aside '{}': {}",
+                         rex::string::PathToUTF8(aside), remove_ec.message());
+        }
+      }
+    } else if (aside_state != SaveContentsState::kEmpty) {
+      // The slot is absent or proven empty: the old-copy aside is the copy, promoted to the slot.
+      bool slot_cleared = true;
+      std::error_code slot_exists_ec;
+      const bool slot_exists = std::filesystem::exists(slot, slot_exists_ec);
+      if (slot_exists_ec) {
+        ContentLogWarn("content: could not check kept copy slot '{}': {}",
+                       rex::string::PathToUTF8(slot), slot_exists_ec.message());
+        slot_cleared = false;
+      } else if (slot_exists) {
+        (void)detail::KeptCopyTestFault("restore:before_remove_empty_slot");
+        std::error_code remove_ec;
+        if (detail::KeptCopyTestFault("restore:fail_remove_empty_slot")) {
+          remove_ec = std::make_error_code(std::errc::operation_not_permitted);
+        } else {
+          std::filesystem::remove_all(slot, remove_ec);
+        }
+        std::error_code still_ec;
+        const bool still_exists = std::filesystem::exists(slot, still_ec);
+        if (remove_ec || still_ec || still_exists) {
+          ContentLogWarn("content: empty kept copy '{}' could not be removed: {}",
+                         rex::string::PathToUTF8(slot),
+                         remove_ec ? remove_ec.message() : "still present");
+          slot_cleared = false;
+        } else {
+          (void)detail::KeptCopyTestFault("restore:after_remove_empty_slot");
+        }
+      }
+      if (slot_cleared) {
+        (void)detail::KeptCopyTestFault("restore:before_promote");
+        std::error_code rename_ec;
+        if (!detail::KeptCopyTestFault("restore:fail_promote")) {
+          std::filesystem::rename(aside, slot, rename_ec);
+        } else {
+          rename_ec = std::make_error_code(std::errc::operation_not_permitted);
+        }
+        if (!rename_ec) {
+          source = slot;
+          (void)detail::KeptCopyTestFault("restore:after_promote");
+        } else {
+          ContentLogWarn("content: could not promote old kept copy '{}' to '{}': {}",
+                         rex::string::PathToUTF8(aside), rex::string::PathToUTF8(slot),
+                         rename_ec.message());
+          source = aside;
+        }
+      } else {
+        source = aside;
+      }
+    } else {
+      std::error_code aside_ec;
+      if (std::filesystem::exists(aside, aside_ec) && !aside_ec) {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(aside, remove_ec);
+        if (remove_ec) {
+          ContentLogWarn("content: could not remove empty kept copy aside '{}': {}",
+                         rex::string::PathToUTF8(aside), remove_ec.message());
+        }
+      }
+    }
+
+    const SaveContentsState package_state = SaveContentsOf(package_path);
+    if (package_state != SaveContentsState::kEmpty) {
+      CleanupBackupMarker(slot);
+      continue;
+    }
+    std::error_code package_exists_ec;
+    const bool package_exists = std::filesystem::exists(package_path, package_exists_ec);
+    if (package_exists_ec) {
+      ContentLogWarn("content: could not check saved game '{}': {}", name,
+                     package_exists_ec.message());
+      CleanupBackupMarker(slot);
+      continue;
+    }
+    if (package_exists) {
+      (void)detail::KeptCopyTestFault("restore:before_remove_empty_package");
+      std::error_code remove_ec;
+      if (detail::KeptCopyTestFault("restore:fail_remove_empty_package")) {
+        remove_ec = std::make_error_code(std::errc::operation_not_permitted);
+      } else {
+        std::filesystem::remove_all(package_path, remove_ec);
+      }
+      std::error_code still_ec;
+      const bool still_exists = std::filesystem::exists(package_path, still_ec);
+      if (remove_ec || still_ec || still_exists) {
+        ContentLogWarn("content: empty saved game folder '{}' could not be removed: {}",
+                       rex::string::PathToUTF8(package_path),
+                       remove_ec ? remove_ec.message() : "still present");
+        CleanupBackupMarker(slot);
+        continue;
+      }
+      (void)detail::KeptCopyTestFault("restore:after_remove_empty_package");
+    }
+    std::error_code source_ec;
+    if (source.empty() || !std::filesystem::exists(source, source_ec) || source_ec) {
+      CleanupBackupMarker(slot);
+      continue;
+    }
+    std::error_code parent_ec;
+    if (detail::KeptCopyTestFault("restore:fail_create_parent")) {
+      parent_ec = std::make_error_code(std::errc::operation_not_permitted);
+    } else {
+      std::filesystem::create_directories(package_path.parent_path(), parent_ec);
+    }
+    if (parent_ec) {
+      ContentLogError("content: could not create the folder for saved game '{}': {}", name,
+                      parent_ec.message());
+      CleanupBackupMarker(slot);
+      continue;
+    }
+    (void)detail::KeptCopyTestFault("restore:before_rename");
+    std::error_code rename_ec;
+    if (!detail::KeptCopyTestFault("restore:fail_rename")) {
+      std::filesystem::rename(source, package_path, rename_ec);
+    } else {
+      rename_ec = std::make_error_code(std::errc::operation_not_permitted);
+    }
+    if (rename_ec) {
+      ContentLogError("content: could not put back saved game '{}' from '{}': {}", name,
+                      rex::string::PathToUTF8(source), rename_ec.message());
+      CleanupBackupMarker(slot);
+      continue;
+    }
+    (void)detail::KeptCopyTestFault("restore:after_rename");
+    CleanupBackupMarker(slot);
+    ContentLogWarn("content: saved game '{}' was missing; its kept copy is back", name);
+  }
+  CleanupBackupMarkers(type_dir);
 }
 
 std::mutex g_kept_copy_test_hook_mutex;
@@ -1183,62 +1083,208 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
     }
 
     const bool is_saved_game = data.content_type == kernel::XContentType::kSavedGame;
-    const bool had_contents = is_saved_game && HasSaveContents(package_path);
-    const std::filesystem::path backup_path = BackupPathFor(package_path);
-    bool kept_copy_removed = true;
-    if (had_contents && !backup_path.empty()) {
-      const std::filesystem::path replaced_path = ReplacedBackupPathFor(backup_path);
+    const bool had_contents =
+        is_saved_game && SaveContentsOf(package_path) != SaveContentsState::kEmpty;
+    bool package_removed = false;
+    bool rewrite_in_flight = false;
+
+    if (!had_contents) {
       std::error_code exists_ec;
-      const bool kept_exists = std::filesystem::exists(backup_path, exists_ec) ||
-                               std::filesystem::exists(replaced_path, exists_ec);
-      if (kept_exists) {
-        (void)detail::KeptCopyTestFault("delete:before_remove_kept");
-        if (!detail::KeptCopyTestFault("delete:fail_remove_kept")) {
-          std::error_code remove_ec;
-          std::filesystem::remove_all(backup_path, remove_ec);
-          std::error_code aside_ec;
-          std::filesystem::remove_all(replaced_path, aside_ec);
-        }
-        CleanupBackupMarker(backup_path);
-        (void)detail::KeptCopyTestFault("delete:after_remove_kept");
-        std::error_code check_ec;
-        kept_copy_removed = !std::filesystem::exists(backup_path, check_ec) && !check_ec &&
-                            !std::filesystem::exists(replaced_path, check_ec) && !check_ec;
-      } else {
-        CleanupBackupMarker(backup_path);
-        CleanupDeletedMarker(backup_path, true);
-        kept_copy_removed = true;
+      const bool package_exists = std::filesystem::exists(package_path, exists_ec);
+      if (exists_ec) {
+        ContentLogWarn("content: could not check package '{}': {}",
+                       rex::string::PathToUTF8(package_path), exists_ec.message());
+        return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
       }
-      if (!kept_copy_removed) {
-        (void)detail::KeptCopyTestFault("delete:before_write_tombstone");
-        bool marked = false;
-        if (!detail::KeptCopyTestFault("delete:fail_write_tombstone")) {
-          marked = WriteDeletedMarker(backup_path);
+      if (package_exists) {
+        if (is_saved_game) {
+          (void)detail::KeptCopyTestFault("delete:before_remove_empty_package");
+          std::error_code remove_ec;
+          if (detail::KeptCopyTestFault("delete:fail_remove_empty_package")) {
+            remove_ec = std::make_error_code(std::errc::operation_not_permitted);
+          } else {
+            std::filesystem::remove_all(package_path, remove_ec);
+          }
+          std::error_code still_ec;
+          const bool still_exists = std::filesystem::exists(package_path, still_ec);
+          if (remove_ec || still_ec || still_exists) {
+            ContentLogWarn("content: empty saved game folder '{}' could not be removed: {}",
+                           rex::string::PathToUTF8(package_path),
+                           remove_ec ? remove_ec.message() : "still present");
+            return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+          }
+          (void)detail::KeptCopyTestFault("delete:after_remove_empty_package");
+        } else {
+          std::error_code remove_ec;
+          std::filesystem::remove_all(package_path, remove_ec);
+          if (remove_ec || std::filesystem::status(package_path, remove_ec).type() !=
+                               std::filesystem::file_type::not_found) {
+            return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+          }
         }
-        if (!marked) {
-          ContentLogError(
-              "content: could not remove or mark deleted kept copy '{}'; not deleting saved game "
-              "'{}'",
-              rex::string::PathToUTF8(backup_path), data.GetFileName());
+        package_removed = true;
+      }
+    } else {
+      const std::filesystem::path backup_path = BackupPathFor(package_path);
+      const std::filesystem::path replaced_path = ReplacedBackupPathFor(backup_path);
+      const std::filesystem::path trash_copy = DeletingPathFor(package_path, "copy");
+      const std::filesystem::path trash_aside = DeletingPathFor(package_path, "copy-aside");
+      const std::filesystem::path trash_save = DeletingPathFor(package_path, "save");
+      rewrite_in_flight = std::ranges::any_of(kept_backups_, [&](const KeptBackup& kept) {
+        return IsSamePackage(kept.package_path, package_path);
+      });
+
+      bool moved_copy = false;
+      bool moved_aside = false;
+      if (!rewrite_in_flight) {
+        (void)detail::KeptCopyTestFault("delete:before_rename_kept_copy");
+        std::error_code slot_ec;
+        const bool slot_exists = std::filesystem::exists(backup_path, slot_ec);
+        if (slot_ec) {
+          ContentLogWarn("content: could not check kept copy '{}': {}",
+                         rex::string::PathToUTF8(backup_path), slot_ec.message());
           return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
         }
-        (void)detail::KeptCopyTestFault("delete:after_write_tombstone");
+        std::error_code aside_ec;
+        const bool aside_exists = std::filesystem::exists(replaced_path, aside_ec);
+        if (aside_ec) {
+          ContentLogWarn("content: could not check old kept copy '{}': {}",
+                         rex::string::PathToUTF8(replaced_path), aside_ec.message());
+          return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+        }
+        if (slot_exists || aside_exists) {
+          std::error_code prep_ec;
+          std::filesystem::create_directories(trash_copy.parent_path(), prep_ec);
+          if (!prep_ec) {
+            std::filesystem::create_directories(trash_aside.parent_path(), prep_ec);
+          }
+          if (prep_ec) {
+            ContentLogWarn("content: could not prepare deleted-copy trash: {}", prep_ec.message());
+            return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+          }
+          if (slot_exists) {
+            std::error_code rename_ec;
+            if (!detail::KeptCopyTestFault("delete:fail_rename_kept_copy")) {
+              std::filesystem::rename(backup_path, trash_copy, rename_ec);
+            } else {
+              rename_ec = std::make_error_code(std::errc::operation_not_permitted);
+            }
+            if (rename_ec) {
+              ContentLogError("content: could not move kept copy '{}' aside; delete refused: {}",
+                              rex::string::PathToUTF8(backup_path), rename_ec.message());
+              CleanupEmptyDeletingDirs(package_path);
+              return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+            }
+            moved_copy = true;
+          }
+          if (aside_exists) {
+            std::error_code rename_ec;
+            if (!detail::KeptCopyTestFault("delete:fail_rename_kept_aside")) {
+              std::filesystem::rename(replaced_path, trash_aside, rename_ec);
+            } else {
+              rename_ec = std::make_error_code(std::errc::operation_not_permitted);
+            }
+            if (rename_ec) {
+              ContentLogError(
+                  "content: could not move old kept copy '{}' aside; delete refused: {}",
+                  rex::string::PathToUTF8(replaced_path), rename_ec.message());
+              if (moved_copy) {
+                std::error_code back_ec;
+                std::filesystem::rename(trash_copy, backup_path, back_ec);
+                if (back_ec) {
+                  ContentLogWarn("content: kept copy '{}' could not be moved back: {}",
+                                 rex::string::PathToUTF8(backup_path), back_ec.message());
+                }
+              }
+              CleanupEmptyDeletingDirs(package_path);
+              return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+            }
+            moved_aside = true;
+          }
+          (void)detail::KeptCopyTestFault("delete:after_rename_kept_copy");
+        }
       }
-    }
 
-    (void)detail::KeptCopyTestFault("delete:before_remove_save");
-    std::error_code ec;
-    auto dir_removed = std::filesystem::remove_all(package_path, ec);
-    if (ec ||
-        std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
-      return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+      const auto rollback_copies = [&]() {
+        if (moved_aside) {
+          std::error_code back_ec;
+          std::filesystem::rename(trash_aside, replaced_path, back_ec);
+          if (back_ec) {
+            ContentLogWarn("content: old kept copy '{}' could not be moved back: {}",
+                           rex::string::PathToUTF8(replaced_path), back_ec.message());
+          }
+        }
+        if (moved_copy) {
+          std::error_code back_ec;
+          std::filesystem::rename(trash_copy, backup_path, back_ec);
+          if (back_ec) {
+            ContentLogWarn("content: kept copy '{}' could not be moved back: {}",
+                           rex::string::PathToUTF8(backup_path), back_ec.message());
+          }
+        }
+        CleanupEmptyDeletingDirs(package_path);
+      };
+
+      std::error_code prep_ec;
+      std::filesystem::create_directories(trash_save.parent_path(), prep_ec);
+      if (prep_ec) {
+        ContentLogWarn("content: could not prepare deleted-save trash: {}", prep_ec.message());
+        rollback_copies();
+        return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+      }
+      (void)detail::KeptCopyTestFault("delete:before_rename_save");
+      std::error_code save_rename_ec;
+      if (!detail::KeptCopyTestFault("delete:fail_rename_save")) {
+        std::filesystem::rename(package_path, trash_save, save_rename_ec);
+      } else {
+        save_rename_ec = std::make_error_code(std::errc::operation_not_permitted);
+      }
+      if (save_rename_ec) {
+        ContentLogError("content: could not move saved game '{}' aside; delete refused: {}",
+                        rex::string::PathToUTF8(package_path), save_rename_ec.message());
+        rollback_copies();
+        return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
+      }
+      package_removed = true;
+      (void)detail::KeptCopyTestFault("delete:after_rename_save");
+      CleanupBackupMarker(backup_path);
+
+      (void)detail::KeptCopyTestFault("delete:before_remove_asides");
+      if (moved_copy) {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(trash_copy, remove_ec);
+        if (remove_ec) {
+          ContentLogWarn(
+              "content: deleted kept copy '{}' was left in the trash and will be cleaned later: {}",
+              rex::string::PathToUTF8(trash_copy), remove_ec.message());
+        }
+      }
+      if (moved_aside) {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(trash_aside, remove_ec);
+        if (remove_ec) {
+          ContentLogWarn(
+              "content: old kept copy '{}' was left in the trash and will be cleaned later: {}",
+              rex::string::PathToUTF8(trash_aside), remove_ec.message());
+        }
+      }
+      {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(trash_save, remove_ec);
+        if (remove_ec) {
+          ContentLogWarn(
+              "content: deleted saved game '{}' was left in the trash and will be cleaned later: "
+              "{}",
+              rex::string::PathToUTF8(trash_save), remove_ec.message());
+        }
+      }
+      (void)detail::KeptCopyTestFault("delete:after_remove_asides");
+      CleanupEmptyDeletingDirs(package_path);
     }
-    (void)detail::KeptCopyTestFault("delete:after_remove_save");
 
     std::error_code ec2;
     bool header_removed = std::filesystem::remove(header_path, ec2);
     std::filesystem::remove(manifest_path, ec2);
-    (void)detail::KeptCopyTestFault("delete:after_remove_header");
 
     std::vector<EnableEntry>& entries = LoadEnableEntriesLocked(warnings);
     const std::string file_name = data.GetFileName();
@@ -1249,18 +1295,20 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
       SaveEnableEntriesLocked(warnings);
     }
 
-    if (had_contents) {
-      if (kept_copy_removed) {
-        CleanupBackupMarker(backup_path);
-        CleanupDeletedMarker(backup_path, true);
+    if (!had_contents) {
+      if (is_saved_game) {
+        // Clearing an empty package never touches the kept copy or its entry.
+        std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+          return IsSamePackage(kept.package_path, package_path);
+        });
       }
+    } else if (!rewrite_in_flight) {
       std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
         return IsSamePackage(kept.package_path, package_path);
       });
     }
-    // An empty or absent package had no save contents: its kept copy and tracking entry stay.
 
-    if (dir_removed == 0 && !header_removed) {
+    if (!package_removed && !header_removed) {
       return Err(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
     }
   }
@@ -1326,276 +1374,167 @@ void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGAT
     if (IsContentOpen(data)) {
       return;  // DeleteContent refuses it as well
     }
-    std::error_code ec;
-    if (backup_path.empty() || !std::filesystem::exists(package_path, ec) || ec) {
+    std::error_code package_ec;
+    const bool package_exists = std::filesystem::exists(package_path, package_ec);
+    if (backup_path.empty() || package_ec || !package_exists) {
       return;
     }
     const std::string name = rex::string::PathToUTF8(package_path.filename());
 
-    const auto discard_package = [&]() {
-      std::error_code remove_ec;
-      std::filesystem::remove_all(package_path, remove_ec);
-      if (remove_ec) {
-        ContentLogWarn("content: could not remove saved game '{}' before its rewrite: {}", name,
-                       remove_ec.message());
-      }
-    };
-
-    if (!HasSaveContents(package_path)) {
+    // An empty package is not a save; the caller's delete of it leaves the kept copy untouched.
+    if (SaveContentsOf(package_path) == SaveContentsState::kEmpty) {
       ContentLogWarn("content: saved game '{}' has no save contents; keeping no copy of it", name);
-      discard_package();
       return;
     }
 
-    const std::filesystem::path deleted_marker = DeletedBackupMarkerFor(backup_path);
     const std::filesystem::path replaced_path = ReplacedBackupPathFor(backup_path);
-    const std::filesystem::path staging_path = StagingBackupPathFor(backup_path);
-    bool old_backup_exists = false;
-    bool old_had_tombstone = false;
-    bool tombstone_removed = false;
+    const auto track_rewrite = [&]() {
+      std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+        return IsSamePackage(kept.package_path, package_path);
+      });
+      kept_backups_.push_back({package_path, backup_path});
+    };
+
     bool old_moved_aside = false;
-    bool package_moved = false;
-
-    const auto write_deleted_marker = [&]() -> bool {
-      if (detail::KeptCopyTestFault("keep:fail_write_tombstone_back")) {
-        return false;
-      }
-      return WriteDeletedMarker(backup_path);
-    };
-
-    const auto restore_old_copy = [&]() {
-      if (old_moved_aside) {
-        std::error_code backup_ec;
-        if (std::filesystem::exists(backup_path, backup_ec) && !backup_ec) {
-          std::error_code remove_ec;
-          std::filesystem::remove_all(backup_path, remove_ec);
-        }
-        bool restored = false;
-        std::error_code rename_ec;
-        if (!detail::KeptCopyTestFault("keep:fail_restore_old_aside")) {
-          std::filesystem::rename(replaced_path, backup_path, rename_ec);
-          restored = !rename_ec;
-        }
-        if (!restored) {
-          ContentLogWarn(
-              "content: old kept copy '{}' could not be put back in its slot; it stays beside it "
-              "as '{}'",
-              rex::string::PathToUTF8(backup_path), rex::string::PathToUTF8(replaced_path));
-        }
-        old_moved_aside = false;
-      }
-      if (old_had_tombstone && old_backup_exists && tombstone_removed) {
-        if (!write_deleted_marker()) {
-          ContentLogError(
-              "content: deleted-copy marker '{}' could not be restored; the old kept copy must "
-              "not be restored",
-              rex::string::PathToUTF8(deleted_marker));
-        }
-      }
-    };
-
-    const auto abort_keep_old = [&]() {
-      restore_old_copy();
-      std::error_code staging_ec;
-      std::filesystem::remove_all(staging_path, staging_ec);
-      if (old_backup_exists && !package_moved) {
-        // Remove the current package so the title's delete cleanup does not touch the old copy.
-        discard_package();
-      }
-    };
-
-    // The old tombstone goes first; nothing may be moved under a tombstoned path.
-    std::error_code tombstone_ec;
-    const bool tombstone_exists = std::filesystem::exists(deleted_marker, tombstone_ec);
-    if (tombstone_ec) {
-      ContentLogWarn("content: could not check deleted-copy marker '{}': {}",
-                     rex::string::PathToUTF8(deleted_marker), tombstone_ec.message());
-      discard_package();
-      return;
-    }
-    if (tombstone_exists) {
-      old_had_tombstone = true;
-      (void)detail::KeptCopyTestFault("keep:before_tombstone_remove");
-      bool removed = false;
-      if (!detail::KeptCopyTestFault("keep:fail_remove_tombstone")) {
-        removed = RemoveDeletedMarker(backup_path);
-      }
-      if (!removed) {
-        ContentLogWarn(
-            "content: deleted-copy marker '{}' could not be removed; keeping the old copy and no "
-            "new one for saved game '{}'",
-            rex::string::PathToUTF8(deleted_marker), name);
-        discard_package();
+    const SaveContentsState old_state = SaveContentsOf(backup_path);
+    if (old_state != SaveContentsState::kEmpty) {
+      (void)detail::KeptCopyTestFault("keep:before_rename_old_aside");
+      std::error_code aside_ec;
+      const bool stale_aside = std::filesystem::exists(replaced_path, aside_ec);
+      if (aside_ec) {
+        ContentLogWarn("content: could not check old kept copy aside '{}': {}",
+                       rex::string::PathToUTF8(replaced_path), aside_ec.message());
+        track_rewrite();
         return;
       }
-      tombstone_removed = true;
-      (void)detail::KeptCopyTestFault("keep:after_tombstone_remove");
-    }
-
-    ec.clear();
-    old_backup_exists = std::filesystem::exists(backup_path, ec);
-    if (ec) {
-      ContentLogWarn("content: could not check kept copy '{}' of saved game '{}': {}",
-                     rex::string::PathToUTF8(backup_path), name, ec.message());
-      restore_old_copy();
-      discard_package();
-      return;
-    }
-    if (!old_backup_exists) {
-      // A complete aside copy left by an interrupted swap is the old copy.
-      std::error_code aside_ec;
-      const bool aside_exists = std::filesystem::exists(replaced_path, aside_ec);
-      if (!aside_ec && aside_exists) {
-        if (HasSaveContents(replaced_path)) {
-          std::error_code rename_ec;
-          std::filesystem::rename(replaced_path, backup_path, rename_ec);
-          if (!rename_ec) {
-            old_backup_exists = true;
-          } else {
-            ContentLogWarn("content: could not move aside kept copy '{}' back into its slot: {}",
-                           rex::string::PathToUTF8(replaced_path), rename_ec.message());
-          }
-        } else {
-          std::error_code remove_ec;
-          std::filesystem::remove_all(replaced_path, remove_ec);
-        }
-      }
-    }
-
-    if (old_backup_exists) {
-      if (IsReadOnlyCopy(backup_path)
-#if !defined(_WIN32)
-          || IsReadOnlyPath(backup_path.parent_path())
-#endif
-      ) {
-        ContentLogWarn(
-            "content: kept copy '{}' of saved game '{}' is read-only; keeping the old copy and not "
-            "keeping a new one",
-            rex::string::PathToUTF8(backup_path), name);
-        abort_keep_old();
-        return;
-      }
-      // A stale aside from an earlier interrupted swap must not block this one.
-      std::error_code aside_ec;
-      const bool aside_exists = std::filesystem::exists(replaced_path, aside_ec);
-      if (!aside_ec && aside_exists) {
-        bool removed = false;
+      if (stale_aside) {
+        bool cleared = false;
         if (!detail::KeptCopyTestFault("keep:fail_remove_stale_aside")) {
           std::error_code remove_ec;
           std::filesystem::remove_all(replaced_path, remove_ec);
           std::error_code exists_ec;
-          removed = !std::filesystem::exists(replaced_path, exists_ec) && !exists_ec;
+          cleared = !std::filesystem::exists(replaced_path, exists_ec) && !exists_ec;
         }
-        if (!removed) {
+        if (!cleared) {
           ContentLogWarn(
-              "content: old kept copy '{}' could not be cleared before replacing it; keeping the "
-              "old copy and not keeping a new one",
+              "content: old kept copy aside '{}' could not be cleared; keeping the old copy and "
+              "not keeping a new one",
               rex::string::PathToUTF8(replaced_path));
-          abort_keep_old();
+          track_rewrite();
           return;
         }
       }
-      (void)detail::KeptCopyTestFault("keep:before_rename_old_aside");
-      bool renamed = false;
+      std::error_code rename_ec;
       if (!detail::KeptCopyTestFault("keep:fail_rename_old_aside")) {
-        std::error_code rename_ec;
         std::filesystem::rename(backup_path, replaced_path, rename_ec);
-        if (!rename_ec) {
-          renamed = true;
-        } else {
-          ContentLogWarn(
-              "content: kept copy '{}' of saved game '{}' could not be moved aside; keeping the "
-              "old "
-              "copy and not keeping a new one: {}",
-              rex::string::PathToUTF8(backup_path), name, rename_ec.message());
-        }
+      } else {
+        rename_ec = std::make_error_code(std::errc::operation_not_permitted);
       }
-      if (!renamed) {
-        abort_keep_old();
+      if (rename_ec) {
+        ContentLogWarn(
+            "content: kept copy '{}' of saved game '{}' could not be moved aside; keeping the old "
+            "copy and not keeping a new one: {}",
+            rex::string::PathToUTF8(backup_path), name, rename_ec.message());
+        track_rewrite();
         return;
       }
       old_moved_aside = true;
       (void)detail::KeptCopyTestFault("keep:after_rename_old_aside");
+    } else {
+      std::error_code slot_ec;
+      const bool empty_slot = std::filesystem::exists(backup_path, slot_ec);
+      if (empty_slot && !slot_ec) {
+        std::error_code remove_ec;
+        if (detail::KeptCopyTestFault("keep:fail_remove_empty_slot")) {
+          remove_ec = std::make_error_code(std::errc::operation_not_permitted);
+        } else {
+          std::filesystem::remove_all(backup_path, remove_ec);
+        }
+        std::error_code still_ec;
+        if (remove_ec || std::filesystem::exists(backup_path, still_ec) || still_ec) {
+          ContentLogWarn("content: empty kept copy '{}' could not be removed: {}",
+                         rex::string::PathToUTF8(backup_path),
+                         remove_ec ? remove_ec.message() : "still present");
+          track_rewrite();
+          return;
+        }
+      }
+      const SaveContentsState aside_state = SaveContentsOf(replaced_path);
+      if (aside_state != SaveContentsState::kEmpty) {
+        // A complete old-copy aside left by an interrupted swap is the old copy.
+        old_moved_aside = true;
+      } else {
+        std::error_code aside_exists_ec;
+        if (std::filesystem::exists(replaced_path, aside_exists_ec) && !aside_exists_ec) {
+          std::error_code remove_ec;
+          std::filesystem::remove_all(replaced_path, remove_ec);
+        }
+      }
     }
 
-    bool installed = false;
-    (void)detail::KeptCopyTestFault("keep:before_rename_package");
-    if (!detail::KeptCopyTestFault("keep:fail_rename_package")) {
-      std::error_code rename_ec;
-      std::filesystem::rename(package_path, backup_path, rename_ec);
-      if (!rename_ec) {
-        installed = true;
-        package_moved = true;
-      }
-    }
-    if (installed) {
-      (void)detail::KeptCopyTestFault("keep:after_rename_package");
+    // The slot's parent folder exists before the first rename, so the first copy is a rename too.
+    std::error_code parent_ec;
+    if (detail::KeptCopyTestFault("keep:fail_create_slot_folder")) {
+      parent_ec = std::make_error_code(std::errc::operation_not_permitted);
     } else {
-      (void)detail::KeptCopyTestFault("keep:before_stage_copy");
-      std::error_code clear_ec;
-      std::filesystem::remove_all(staging_path, clear_ec);
-      std::error_code staging_ec;
-      const bool staging_exists = std::filesystem::exists(staging_path, staging_ec);
-      bool staged = false;
-      if (!staging_ec && !staging_exists && !detail::KeptCopyTestFault("keep:fail_copy_package")) {
-        std::error_code copy_ec;
-        staged = CopyPackageContents(package_path, staging_path, copy_ec) &&
-                 HasSaveContents(staging_path);
-        if (!staged) {
-          std::error_code cleanup_ec;
-          std::filesystem::remove_all(staging_path, cleanup_ec);
-        }
-      }
-      if (staged) {
-        (void)detail::KeptCopyTestFault("keep:after_stage_copy");
-        (void)detail::KeptCopyTestFault("keep:before_stage_rename");
-        if (!detail::KeptCopyTestFault("keep:fail_rename_staging")) {
-          std::error_code install_ec;
-          std::filesystem::rename(staging_path, backup_path, install_ec);
-          if (!install_ec) {
-            installed = true;
-          }
-        }
-        if (installed) {
-          (void)detail::KeptCopyTestFault("keep:after_stage_rename");
-        } else {
-          std::error_code cleanup_ec;
-          std::filesystem::remove_all(staging_path, cleanup_ec);
-        }
+      std::filesystem::create_directories(backup_path.parent_path(), parent_ec);
+    }
+    bool installed = false;
+    std::error_code install_ec;
+    if (parent_ec) {
+      install_ec = parent_ec;
+    } else {
+      (void)detail::KeptCopyTestFault("keep:before_rename_package");
+      if (!detail::KeptCopyTestFault("keep:fail_rename_package")) {
+        std::filesystem::rename(package_path, backup_path, install_ec);
+        installed = !install_ec;
+      } else {
+        install_ec = std::make_error_code(std::errc::operation_not_permitted);
       }
     }
     if (!installed) {
-      abort_keep_old();
-      ContentLogWarn("content: no copy of the saved game '{}' kept before it is rewritten: {}",
-                     name, ec.message());
+      ContentLogWarn(
+          "content: saved game '{}' could not be renamed into its kept copy slot '{}': {}; "
+          "keeping no new copy",
+          name, rex::string::PathToUTF8(backup_path), install_ec.message());
+      if (old_moved_aside) {
+        (void)detail::KeptCopyTestFault("keep:before_restore_old_aside");
+        std::error_code restore_ec;
+        if (!detail::KeptCopyTestFault("keep:fail_restore_old_aside")) {
+          std::filesystem::rename(replaced_path, backup_path, restore_ec);
+        } else {
+          restore_ec = std::make_error_code(std::errc::operation_not_permitted);
+        }
+        if (restore_ec) {
+          ContentLogWarn(
+              "content: old kept copy '{}' could not be moved back to '{}': {}; it stays as '{}'",
+              rex::string::PathToUTF8(replaced_path), rex::string::PathToUTF8(backup_path),
+              restore_ec.message(), rex::string::PathToUTF8(replaced_path));
+        } else {
+          (void)detail::KeptCopyTestFault("keep:after_restore_old_aside");
+        }
+      }
+      track_rewrite();
       return;
     }
-    (void)detail::KeptCopyTestFault("keep:after_place_copy");
-    if (!package_moved) {
-      (void)detail::KeptCopyTestFault("keep:before_discard_package");
-      discard_package();
-      (void)detail::KeptCopyTestFault("keep:after_discard_package");
-    }
-    if (old_backup_exists && old_moved_aside) {
+    (void)detail::KeptCopyTestFault("keep:after_rename_package");
+    if (old_moved_aside) {
       (void)detail::KeptCopyTestFault("keep:before_aside_cleanup");
       std::error_code remove_ec;
       std::filesystem::remove_all(replaced_path, remove_ec);
       std::error_code exists_ec;
-      const bool aside_exists = std::filesystem::exists(replaced_path, exists_ec);
-      if (remove_ec || exists_ec || aside_exists) {
+      const bool still_exists = std::filesystem::exists(replaced_path, exists_ec);
+      if (remove_ec || exists_ec || still_exists) {
         ContentLogWarn(
             "content: old kept copy '{}' of saved game '{}' was left aside; it will be cleaned on "
-            "a later start",
-            rex::string::PathToUTF8(replaced_path), name);
+            "a later start: {}",
+            rex::string::PathToUTF8(replaced_path), name,
+            remove_ec ? remove_ec.message() : "still present");
       }
       (void)detail::KeptCopyTestFault("keep:after_aside_cleanup");
     }
     CleanupBackupMarker(backup_path);
-    CleanupDeletedMarker(backup_path, true);
-    std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
-      return IsSamePackage(kept.package_path, package_path);
-    });
-    kept_backups_.push_back({package_path, backup_path});
+    track_rewrite();
     ContentLogInfo("content: saved game '{}' previous contents are kept as its backup", name);
   }
 }
@@ -1616,16 +1555,13 @@ void ContentManager::FinishKeptBackup(const std::filesystem::path& package_path)
     if (kept == kept_backups_.end()) {
       return;
     }
-    if (!HasSaveContents(package_path)) {
-      // The package closed without save data (for example after a failed header write). Keep the
-      // entry and the copy so the next start can put the previous save back.
-      return;
-    }
     const std::filesystem::path backup_path = kept->backup_path;
     kept_backups_.erase(kept);
     CleanupBackupMarker(backup_path);
-    ContentLogInfo("content: saved game '{}' closed; its previous contents are kept as a backup",
-                   rex::string::PathToUTF8(package_path.filename()));
+    if (HasSaveContents(package_path)) {
+      ContentLogInfo("content: saved game '{}' closed; its previous contents are kept as a backup",
+                     rex::string::PathToUTF8(package_path.filename()));
+    }
   }
 }
 
@@ -1638,18 +1574,13 @@ void ContentManager::RestoreInterruptedSaves() {
       if (!IsHexName(title_dir.filename(), 8)) {
         continue;
       }
-      for (const std::filesystem::path& type_dir :
-           Subdirectories(title_dir / kGameContentBackupDirName)) {
-        PrepareBackupDirectory(type_dir);
-        for (const std::filesystem::path& backup_path : Subdirectories(type_dir)) {
-          const std::string backup_name = rex::string::PathToUTF8(backup_path.filename());
-          if (IsTemporaryBackupName(backup_name)) {
-            continue;
-          }
-          RestoreInterruptedSave(backup_path,
-                                 title_dir / type_dir.filename() / backup_path.filename());
+      const std::filesystem::path backup_dir = title_dir / kGameContentBackupDirName;
+      CleanupDeletingTrash(backup_dir);
+      for (const std::filesystem::path& type_dir : Subdirectories(backup_dir)) {
+        if (type_dir.filename() == kDeletingDirName) {
+          continue;
         }
-        CleanupOrphanBackupEntries(type_dir);
+        RestoreInterruptedSavesInTypeDir(type_dir);
       }
     }
   }
