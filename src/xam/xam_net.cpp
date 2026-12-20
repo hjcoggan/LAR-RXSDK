@@ -1242,10 +1242,13 @@ u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<
   }
   if (online) {
     // Let two local instances "bind" the same system link port: the real match transport goes
-    // through the relay, not this OS socket. Windows has always done this; POSIX online binds
-    // match it so local instances behave the same.
+    // through the relay, not this OS socket. Windows and Linux allow the second unicast UDP bind
+    // with SO_REUSEADDR alone; macOS needs SO_REUSEPORT beside SO_REUSEADDR.
     const i32 yes = 1;
     socket->socket.SetOption(SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#if defined(__APPLE__) && defined(SO_REUSEPORT)
+    socket->socket.SetOption(SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes));
+#endif
   }
 
   if (!online) {
