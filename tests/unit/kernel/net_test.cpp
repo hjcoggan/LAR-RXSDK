@@ -1754,6 +1754,19 @@ class OnlineTestRelay {
 
   size_t Registers() const { return registers_.load(); }
 
+  size_t Pongs() const { return pongs_.load(); }
+
+  bool SendRaw(const void* data, size_t len) { return SendToClient(data, len); }
+
+  bool SendPing(uint64_t token) {
+    mo::PingMsg msg{};
+    msg.hdr.magic = mo::kMagic;
+    msg.hdr.version = mo::kProtocolVersion;
+    msg.hdr.type = static_cast<uint8_t>(mo::MsgType::kPing);
+    msg.token = token;
+    return SendToClient(&msg, sizeof(msg));
+  }
+
   bool SendRelayDeliver(uint32_t src_vip, uint16_t src_port, const void* inner, uint16_t len) {
     std::vector<uint8_t> packet(sizeof(mo::RelayMsg) + len);
     mo::RelayMsg msg{};
@@ -1822,6 +1835,10 @@ class OnlineTestRelay {
     if (header.magic != mo::kMagic || header.version != mo::kProtocolVersion) {
       return;
     }
+    if (header.type == static_cast<uint8_t>(mo::MsgType::kPong)) {
+      pongs_.fetch_add(1);
+      return;
+    }
     if (header.type != static_cast<uint8_t>(mo::MsgType::kRegister)) {
       return;
     }
@@ -1858,7 +1875,16 @@ class OnlineTestRelay {
   i32 client_addr_len_ = 0;
   bool have_client_ = false;
   std::atomic<size_t> registers_{0};
+  std::atomic<size_t> pongs_{0};
 };
+
+bool PingRoundTrip(OnlineTestRelay& relay, uint64_t token) {
+  const size_t before = relay.Pongs();
+  if (!relay.SendPing(token)) {
+    return false;
+  }
+  return WaitUntil([&] { return relay.Pongs() > before; }, std::chrono::milliseconds(2000));
+}
 
 // Enables online play and points the client at a relay, then shuts the client down and puts the
 // settings back at the end of the test.
@@ -2106,6 +2132,25 @@ REX_TEST_CASE("net: a relayed datagram is queued on the matching socket and read
       REQUIRE(port != 0);
       Nonblocking(c, socket);
       REQUIRE(WaitUntil([&] { return relay.Registers() >= 1; }));
+      mo::RelayMsg oversized{};
+      oversized.hdr.magic = mo::kMagic;
+      oversized.hdr.version = mo::kProtocolVersion;
+      oversized.hdr.type = static_cast<uint8_t>(mo::MsgType::kRelayDeliver);
+      oversized.addr = 0x0A0000BB;
+      oversized.src_port = port;
+      oversized.inner_len = 2000;
+      REQUIRE(relay.SendRaw(&oversized, sizeof(oversized)));
+      REQUIRE(PingRoundTrip(relay, 0x41));
+      const u32 bad_buffer = c.Alloc(16);
+      const u32 bad_from = c.Alloc(16);
+      const u32 bad_from_len = c.Alloc(4);
+      c.Store32(bad_from_len, 16);
+      const u32 bad_result =
+          c.XAM("NetDll_recvfrom", {0, socket, bad_buffer, 16, 0, bad_from, bad_from_len});
+      const u32 bad_error = c.XAM("NetDll_WSAGetLastError");
+      CHECK(bad_result == kSocketError);
+      CHECK(bad_error == kWSAEWOULDBLOCK);
+
       const u8 inner[] = {0xDE, 0xAD, 0xBE, 0xEF};
       REQUIRE(relay.SendRelayDeliver(0x0A000042, port, inner, sizeof(inner)));
       const u32 buffer = c.Alloc(16);
