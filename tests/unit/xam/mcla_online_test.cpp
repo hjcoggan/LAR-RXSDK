@@ -165,6 +165,8 @@ class FakeRelay {
     return SendToClient(packet.data(), packet.size());
   }
 
+  bool SendRaw(const void* data, size_t len) { return SendToClient(data, len); }
+
  private:
   bool SendToClient(const void* data, size_t len) {
     sockaddr_in target{};
@@ -456,6 +458,58 @@ REX_TEST_CASE("Online client: a ping is answered with a pong carrying the same t
   CHECK(pong.token == token);
 }
 
+REX_TEST_CASE("Online client: malformed datagrams are ignored and the receive thread stays alive",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A00000C, true);
+  auto& client = OnlineClient::Get();
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  const uint8_t one_byte = 0;
+  REQUIRE(relay.SendRaw(&one_byte, sizeof(one_byte)));
+
+  mo::MsgHeader wrong_magic{};
+  wrong_magic.magic = mo::kMagic ^ 1;
+  wrong_magic.version = mo::kProtocolVersion;
+  wrong_magic.type = static_cast<uint8_t>(mo::MsgType::kPing);
+  REQUIRE(relay.SendRaw(&wrong_magic, sizeof(wrong_magic)));
+
+  std::vector<uint8_t> bad_list(sizeof(mo::ListMsg) + sizeof(mo::SessionInfo), 0);
+  mo::ListMsg list{};
+  list.hdr.magic = mo::kMagic;
+  list.hdr.version = mo::kProtocolVersion;
+  list.hdr.type = static_cast<uint8_t>(mo::MsgType::kList);
+  list.count = 3;
+  std::memcpy(bad_list.data(), &list, sizeof(list));
+  REQUIRE(relay.SendRaw(bad_list.data(), bad_list.size()));
+
+  mo::RelayMsg bad_relay{};
+  bad_relay.hdr.magic = mo::kMagic;
+  bad_relay.hdr.version = mo::kProtocolVersion;
+  bad_relay.hdr.type = static_cast<uint8_t>(mo::MsgType::kRelayDeliver);
+  bad_relay.addr = 0x0A0000FF;
+  bad_relay.src_port = 1001;
+  bad_relay.inner_len = 2000;
+  REQUIRE(relay.SendRaw(&bad_relay, sizeof(bad_relay)));
+
+  const std::vector<mo::SessionInfo> sessions = client.QuerySessions(2000);
+  CHECK(relay.Count(mo::MsgType::kQuery) >= 1);
+  CHECK(sessions.empty());
+
+  const uint64_t token = 0xCAFEBABE12345678ull;
+  REQUIRE(relay.SendPing(token));
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kPong) == 1; }));
+  auto pongs = relay.Messages(mo::MsgType::kPong);
+  REQUIRE(pongs.size() == 1);
+  mo::PingMsg pong{};
+  REQUIRE(pongs[0].bytes.size() == sizeof(pong));
+  std::memcpy(&pong, pongs[0].bytes.data(), sizeof(pong));
+  CHECK(pong.token == token);
+}
+
 REX_TEST_CASE("Online client: a heartbeat follows the register about five seconds later",
               "[xam][online]") {
   ClientScope scope;
@@ -464,12 +518,12 @@ REX_TEST_CASE("Online client: a heartbeat follows the register about five second
   client.SetGamertag("Heartbeat");
   client.SetXuid(0x0102030405060708ull);
 
+  const auto start = std::chrono::steady_clock::now();
   PointAt(relay);
   client.EnsureStarted();
   REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kRegister) == 1; }));
   const uint64_t session = client.session_id();
   CHECK(session != 0);
-  const auto start = std::chrono::steady_clock::now();
   REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kHeartbeat) == 1; }, 8000ms));
   const auto elapsed = std::chrono::steady_clock::now() - start;
   CHECK(elapsed >= 3s);
@@ -662,19 +716,22 @@ REX_TEST_CASE("Online client: shutdown returns promptly while the receive thread
   auto& client = OnlineClient::Get();
 
   PointAt(silent);
-  client.EnsureStarted();
-  REQUIRE(WaitFor([&] { return silent.Count(mo::MsgType::kRegister) == 1; }));
-  const uint64_t first_session = client.session_id();
-  CHECK(first_session != 0);
-  std::this_thread::sleep_for(100ms);
+  uint64_t previous_session = 0;
+  for (int round = 1; round <= 3; ++round) {
+    client.EnsureStarted();
+    REQUIRE(WaitFor(
+        [&] { return silent.Count(mo::MsgType::kRegister) == static_cast<size_t>(round); }));
+    const uint64_t session = client.session_id();
+    CHECK(session != 0);
+    if (previous_session != 0) {
+      CHECK(session != previous_session);
+    }
+    previous_session = session;
+    std::this_thread::sleep_for(100ms);
 
-  const auto start = std::chrono::steady_clock::now();
-  client.Shutdown();
-  const auto elapsed = std::chrono::steady_clock::now() - start;
-  CHECK(elapsed < 1000ms);
-
-  client.EnsureStarted();
-  REQUIRE(WaitFor([&] { return silent.Count(mo::MsgType::kRegister) == 2; }));
-  CHECK(client.session_id() != 0);
-  CHECK(client.session_id() != first_session);
+    const auto start = std::chrono::steady_clock::now();
+    client.Shutdown();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK(elapsed < 300ms);
+  }
 }

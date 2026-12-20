@@ -576,6 +576,8 @@ void OnlineClient::RecvLoop() {
       break;
     }
     if (waited == rex::platform::WaitResult::kFailed) {
+      REXXAM_ERROR("[mcla-online] control socket wait failed: {}",
+                   rex::platform::GetSocketError());
       break;
     }
     if (waited != rex::platform::WaitResult::kSuccess) {
