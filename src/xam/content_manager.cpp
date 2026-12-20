@@ -120,6 +120,79 @@ void ContentPackage::LoadPackageLicenseMask(const std::filesystem::path& header_
 
 namespace {
 
+enum class DeferredLogLevel { kWarn, kError, kInfo };
+
+struct DeferredLogEntry {
+  DeferredLogLevel level;
+  std::string text;
+};
+
+inline thread_local std::vector<DeferredLogEntry>* g_deferred_logs = nullptr;
+
+void EmitDeferredLog(const DeferredLogEntry& entry) {
+  switch (entry.level) {
+    case DeferredLogLevel::kWarn:
+      REXSYS_WARN("{}", entry.text);
+      break;
+    case DeferredLogLevel::kError:
+      REXSYS_ERROR("{}", entry.text);
+      break;
+    case DeferredLogLevel::kInfo:
+      REXSYS_INFO("{}", entry.text);
+      break;
+  }
+}
+
+template <typename... Args>
+void ContentLogWarn(std::format_string<Args...> format, Args&&... args) {
+  std::string message = std::format(format, std::forward<Args>(args)...);
+  if (g_deferred_logs) {
+    g_deferred_logs->push_back({DeferredLogLevel::kWarn, std::move(message)});
+  } else {
+    REXSYS_WARN("{}", message);
+  }
+}
+
+template <typename... Args>
+void ContentLogError(std::format_string<Args...> format, Args&&... args) {
+  std::string message = std::format(format, std::forward<Args>(args)...);
+  if (g_deferred_logs) {
+    g_deferred_logs->push_back({DeferredLogLevel::kError, std::move(message)});
+  } else {
+    REXSYS_ERROR("{}", message);
+  }
+}
+
+template <typename... Args>
+void ContentLogInfo(std::format_string<Args...> format, Args&&... args) {
+  std::string message = std::format(format, std::forward<Args>(args)...);
+  if (g_deferred_logs) {
+    g_deferred_logs->push_back({DeferredLogLevel::kInfo, std::move(message)});
+  } else {
+    REXSYS_INFO("{}", message);
+  }
+}
+
+class ScopedLogBuffer {
+ public:
+  explicit ScopedLogBuffer(std::vector<DeferredLogEntry>& target)
+      : target_(target), previous_(g_deferred_logs) {
+    g_deferred_logs = &target_;
+  }
+  ScopedLogBuffer(const ScopedLogBuffer&) = delete;
+  ScopedLogBuffer& operator=(const ScopedLogBuffer&) = delete;
+  ~ScopedLogBuffer() {
+    g_deferred_logs = previous_;
+    for (const DeferredLogEntry& entry : target_) {
+      EmitDeferredLog(entry);
+    }
+  }
+
+ private:
+  std::vector<DeferredLogEntry>& target_;
+  std::vector<DeferredLogEntry>* previous_;
+};
+
 constexpr std::string_view kGameUserContentDirName = "profile";
 
 constexpr std::string_view kGameContentBackupDirName = "Backups";
@@ -246,8 +319,8 @@ void CleanupBackupMarker(const std::filesystem::path& backup_path) {
   ec.clear();
   std::filesystem::remove(marker, ec);
   if (ec) {
-    REXSYS_WARN("content: could not remove leftover save marker '{}': {}",
-                rex::string::PathToUTF8(marker), ec.message());
+    ContentLogWarn("content: could not remove leftover save marker '{}': {}",
+                   rex::string::PathToUTF8(marker), ec.message());
   }
 }
 
@@ -260,8 +333,8 @@ void CleanupDeletedMarker(const std::filesystem::path& backup_path, bool warn) {
   ec.clear();
   std::filesystem::remove(marker, ec);
   if (warn && ec) {
-    REXSYS_WARN("content: could not remove deleted-copy marker '{}': {}",
-                rex::string::PathToUTF8(marker), ec.message());
+    ContentLogWarn("content: could not remove deleted-copy marker '{}': {}",
+                   rex::string::PathToUTF8(marker), ec.message());
   }
 }
 
@@ -297,7 +370,7 @@ void RestoreInterruptedSave(const std::filesystem::path& backup_path,
   std::error_code ec;
   const bool save_exists = std::filesystem::exists(package_path, ec);
   if (ec) {
-    REXSYS_WARN("content: could not check saved game '{}': {}", name, ec.message());
+    ContentLogWarn("content: could not check saved game '{}': {}", name, ec.message());
     return;
   }
   if (save_exists) {
@@ -313,8 +386,8 @@ void RestoreInterruptedSave(const std::filesystem::path& backup_path,
   std::error_code deleted_ec;
   const bool deleted = std::filesystem::exists(deleted_marker, deleted_ec);
   if (deleted_ec) {
-    REXSYS_WARN("content: could not check deleted-copy marker '{}': {}",
-                rex::string::PathToUTF8(deleted_marker), deleted_ec.message());
+    ContentLogWarn("content: could not check deleted-copy marker '{}': {}",
+                   rex::string::PathToUTF8(deleted_marker), deleted_ec.message());
     return;
   }
   if (deleted) {
@@ -327,14 +400,16 @@ void RestoreInterruptedSave(const std::filesystem::path& backup_path,
     if (!cleanup_ec && !still_exists && !exists_ec) {
       CleanupDeletedMarker(backup_path, true);
     } else {
-      REXSYS_WARN("content: deleted kept copy '{}' could not be removed; leaving it marked deleted",
-                  rex::string::PathToUTF8(backup_path));
+      ContentLogWarn(
+          "content: deleted kept copy '{}' could not be removed; leaving it marked deleted",
+          rex::string::PathToUTF8(backup_path));
     }
     return;
   }
   if (!HasSaveContents(backup_path)) {
-    REXSYS_WARN("content: kept copy '{}' of saved game '{}' has no save contents; not restoring it",
-                rex::string::PathToUTF8(backup_path), name);
+    ContentLogWarn(
+        "content: kept copy '{}' of saved game '{}' has no save contents; not restoring it",
+        rex::string::PathToUTF8(backup_path), name);
     CleanupBackupMarker(backup_path);
     return;
   }
@@ -344,12 +419,12 @@ void RestoreInterruptedSave(const std::filesystem::path& backup_path,
     std::filesystem::rename(backup_path, package_path, ec);
   }
   if (ec) {
-    REXSYS_ERROR("content: could not put back saved game '{}' from '{}': {}", name,
-                 rex::string::PathToUTF8(backup_path), ec.message());
+    ContentLogError("content: could not put back saved game '{}' from '{}': {}", name,
+                    rex::string::PathToUTF8(backup_path), ec.message());
     return;
   }
   CleanupBackupMarker(backup_path);
-  REXSYS_WARN("content: saved game '{}' was missing; its kept copy is back", name);
+  ContentLogWarn("content: saved game '{}' was missing; its kept copy is back", name);
 }
 
 void CleanupOrphanBackupEntries(const std::filesystem::path& type_dir) {
@@ -412,8 +487,8 @@ void MarkDeletedBackup(const std::filesystem::path& package_path) {
   }
   const std::filesystem::path deleted_marker = DeletedBackupMarkerFor(backup_path);
   if (!platform::WriteHostFile(deleted_marker, std::string_view{"deleted\n"})) {
-    REXSYS_WARN("content: could not mark deleted kept copy '{}' as deleted",
-                rex::string::PathToUTF8(backup_path));
+    ContentLogWarn("content: could not mark deleted kept copy '{}' as deleted",
+                   rex::string::PathToUTF8(backup_path));
   }
   CleanupBackupMarker(backup_path);
   std::error_code remove_ec;
@@ -423,7 +498,7 @@ void MarkDeletedBackup(const std::filesystem::path& package_path) {
   if (!remove_ec && !still_exists && !exists_ec) {
     CleanupDeletedMarker(backup_path, true);
   } else {
-    REXSYS_WARN(
+    ContentLogWarn(
         "content: could not remove deleted kept copy '{}'; it is marked deleted and will not be "
         "restored",
         rex::string::PathToUTF8(backup_path));
@@ -889,7 +964,9 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
       data.title_id == kernel::kRunningTitleID ? GetTitleID() : static_cast<u32>(data.title_id);
 
   std::vector<std::string> warnings;
+  std::vector<DeferredLogEntry> logs;
   {
+    ScopedLogBuffer buffer(logs);
     const rex::ScopeGuard log_warnings([&warnings] { detail::LogWarnings(warnings); });
     std::unique_lock lock(mutex_);
     install_done_.wait(lock, [&] { return !IsInstalling(package_path); });
@@ -984,93 +1061,98 @@ void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGAT
   const std::filesystem::path package_path = ResolvePackagePath(xuid, data);
   const std::filesystem::path backup_path = BackupPathFor(package_path);
 
-  std::lock_guard lock(mutex_);
-  if (IsContentOpen(data)) {
-    return;  // DeleteContent refuses it as well
-  }
-  std::error_code ec;
-  if (backup_path.empty() || !std::filesystem::exists(package_path, ec) || ec) {
-    return;
-  }
-  const std::string name = rex::string::PathToUTF8(package_path.filename());
-
-  const auto discard_package = [&]() {
-    std::error_code remove_ec;
-    std::filesystem::remove_all(package_path, remove_ec);
-    if (remove_ec) {
-      REXSYS_WARN("content: could not remove saved game '{}' before its rewrite: {}", name,
-                  remove_ec.message());
+  std::vector<DeferredLogEntry> logs;
+  {
+    ScopedLogBuffer buffer(logs);
+    std::lock_guard lock(mutex_);
+    if (IsContentOpen(data)) {
+      return;  // DeleteContent refuses it as well
     }
-  };
+    std::error_code ec;
+    if (backup_path.empty() || !std::filesystem::exists(package_path, ec) || ec) {
+      return;
+    }
+    const std::string name = rex::string::PathToUTF8(package_path.filename());
 
-  if (!HasSaveContents(package_path)) {
-    REXSYS_WARN("content: saved game '{}' has no save contents; keeping no copy of it", name);
-    discard_package();
-    return;
-  }
+    const auto discard_package = [&]() {
+      std::error_code remove_ec;
+      std::filesystem::remove_all(package_path, remove_ec);
+      if (remove_ec) {
+        ContentLogWarn("content: could not remove saved game '{}' before its rewrite: {}", name,
+                       remove_ec.message());
+      }
+    };
 
-  ec.clear();
-  const bool old_backup_exists = std::filesystem::exists(backup_path, ec);
-  if (ec) {
-    REXSYS_WARN("content: could not check kept copy '{}' of saved game '{}': {}",
-                rex::string::PathToUTF8(backup_path), name, ec.message());
-    discard_package();
-    return;
-  }
-  if (old_backup_exists) {
-    if (IsReadOnlyCopy(backup_path) || IsReadOnlyPath(backup_path.parent_path())) {
-      REXSYS_WARN(
-          "content: kept copy '{}' of saved game '{}' is read-only; keeping the old copy and not "
-          "keeping a new one",
-          rex::string::PathToUTF8(backup_path), name);
+    if (!HasSaveContents(package_path)) {
+      ContentLogWarn("content: saved game '{}' has no save contents; keeping no copy of it", name);
       discard_package();
       return;
     }
-    std::error_code remove_ec;
-    std::filesystem::remove_all(backup_path, remove_ec);
-    std::error_code exists_ec;
-    const bool still_exists = std::filesystem::exists(backup_path, exists_ec);
-    if (remove_ec || still_exists || exists_ec) {
-      REXSYS_WARN(
-          "content: kept copy '{}' of saved game '{}' could not be removed; keeping the old copy "
-          "and not keeping a new one: {}",
-          rex::string::PathToUTF8(backup_path), name,
-          remove_ec ? remove_ec.message() : exists_ec.message());
-      discard_package();
-      return;
-    }
-  }
 
-  std::filesystem::create_directories(backup_path.parent_path(), ec);
-  bool kept = false;
-  if (!ec) {
-    std::filesystem::rename(package_path, backup_path, ec);
-    kept = !ec;
-  }
-  if (!kept) {
     ec.clear();
-    std::filesystem::copy(package_path, backup_path, std::filesystem::copy_options::recursive, ec);
-    if (!ec) {
-      kept = true;
+    const bool old_backup_exists = std::filesystem::exists(backup_path, ec);
+    if (ec) {
+      ContentLogWarn("content: could not check kept copy '{}' of saved game '{}': {}",
+                     rex::string::PathToUTF8(backup_path), name, ec.message());
       discard_package();
-    } else {
+      return;
+    }
+    if (old_backup_exists) {
+      if (IsReadOnlyCopy(backup_path) || IsReadOnlyPath(backup_path.parent_path())) {
+        ContentLogWarn(
+            "content: kept copy '{}' of saved game '{}' is read-only; keeping the old copy and not "
+            "keeping a new one",
+            rex::string::PathToUTF8(backup_path), name);
+        discard_package();
+        return;
+      }
       std::error_code remove_ec;
       std::filesystem::remove_all(backup_path, remove_ec);
-      discard_package();
+      std::error_code exists_ec;
+      const bool still_exists = std::filesystem::exists(backup_path, exists_ec);
+      if (remove_ec || still_exists || exists_ec) {
+        ContentLogWarn(
+            "content: kept copy '{}' of saved game '{}' could not be removed; keeping the old copy "
+            "and not keeping a new one: {}",
+            rex::string::PathToUTF8(backup_path), name,
+            remove_ec ? remove_ec.message() : exists_ec.message());
+        discard_package();
+        return;
+      }
     }
+
+    std::filesystem::create_directories(backup_path.parent_path(), ec);
+    bool kept = false;
+    if (!ec) {
+      std::filesystem::rename(package_path, backup_path, ec);
+      kept = !ec;
+    }
+    if (!kept) {
+      ec.clear();
+      std::filesystem::copy(package_path, backup_path, std::filesystem::copy_options::recursive,
+                            ec);
+      if (!ec) {
+        kept = true;
+        discard_package();
+      } else {
+        std::error_code remove_ec;
+        std::filesystem::remove_all(backup_path, remove_ec);
+        discard_package();
+      }
+    }
+    if (!kept) {
+      ContentLogWarn("content: no copy of the saved game '{}' kept before it is rewritten: {}",
+                     name, ec.message());
+      return;
+    }
+    CleanupBackupMarker(backup_path);
+    CleanupDeletedMarker(backup_path, true);
+    std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+      return IsSamePackage(kept.package_path, package_path);
+    });
+    kept_backups_.push_back({package_path, backup_path});
+    ContentLogInfo("content: saved game '{}' previous contents are kept as its backup", name);
   }
-  if (!kept) {
-    REXSYS_WARN("content: no copy of the saved game '{}' kept before it is rewritten: {}", name,
-                ec.message());
-    return;
-  }
-  CleanupBackupMarker(backup_path);
-  CleanupDeletedMarker(backup_path, true);
-  std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
-    return IsSamePackage(kept.package_path, package_path);
-  });
-  kept_backups_.push_back({package_path, backup_path});
-  REXSYS_INFO("content: saved game '{}' previous contents are kept as its backup", name);
 }
 
 bool ContentManager::HasUnclosedBackups() const {
@@ -1079,18 +1161,22 @@ bool ContentManager::HasUnclosedBackups() const {
 }
 
 void ContentManager::FinishKeptBackup(const std::filesystem::path& package_path) {
-  std::lock_guard lock(mutex_);
-  const auto kept = std::ranges::find_if(kept_backups_, [&](const KeptBackup& candidate) {
-    return IsSamePackage(candidate.package_path, package_path);
-  });
-  if (kept == kept_backups_.end()) {
-    return;
+  std::vector<DeferredLogEntry> logs;
+  {
+    ScopedLogBuffer buffer(logs);
+    std::lock_guard lock(mutex_);
+    const auto kept = std::ranges::find_if(kept_backups_, [&](const KeptBackup& candidate) {
+      return IsSamePackage(candidate.package_path, package_path);
+    });
+    if (kept == kept_backups_.end()) {
+      return;
+    }
+    const std::filesystem::path backup_path = kept->backup_path;
+    kept_backups_.erase(kept);
+    CleanupBackupMarker(backup_path);
+    ContentLogInfo("content: saved game '{}' closed; its previous contents are kept as a backup",
+                   rex::string::PathToUTF8(package_path.filename()));
   }
-  const std::filesystem::path backup_path = kept->backup_path;
-  kept_backups_.erase(kept);
-  CleanupBackupMarker(backup_path);
-  REXSYS_INFO("content: saved game '{}' closed; its previous contents are kept as a backup",
-              rex::string::PathToUTF8(package_path.filename()));
 }
 
 void ContentManager::RestoreInterruptedSaves() {
