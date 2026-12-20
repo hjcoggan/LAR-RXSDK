@@ -575,10 +575,11 @@ REX_TEST_CASE("deleting a save whose kept copy cannot be removed keeps it from r
       REQUIRE(manager.DeleteContent(xuid, data));
       CHECK_FALSE(fs::exists(package));
       CHECK_FALSE(fs::exists(MarkerOf(backup)));
-      CHECK(fs::exists(DeletedMarkerOf(backup)));
 #if defined(_WIN32)
+      CHECK(fs::exists(DeletedMarkerOf(backup)));
       CHECK(fs::exists(backup));
 #else
+      CHECK_FALSE(fs::exists(DeletedMarkerOf(backup)));
       CHECK_FALSE(fs::exists(backup));
 #endif
     });
