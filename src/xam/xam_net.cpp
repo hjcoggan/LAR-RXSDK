@@ -1240,14 +1240,13 @@ u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<
   if (!online && static_cast<u32>(native_name.sin_addr) == 0u) {
     native_name.sin_addr = static_cast<u32>(INADDR_LOOPBACK);
   }
-#if REX_PLATFORM_WIN32
   if (online) {
     // Let two local instances "bind" the same system link port: the real match transport goes
-    // through the relay, not this OS socket.
+    // through the relay, not this OS socket. Windows has always done this; POSIX online binds
+    // match it so local instances behave the same.
     const i32 yes = 1;
     socket->socket.SetOption(SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
   }
-#endif
 
   if (!online) {
     const u16 requested_port = native_name.sin_port;
@@ -1264,12 +1263,14 @@ u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<
   // Offline binds already use the platform port policy and must match the advertised endpoint.
   // Online, retry a refused privileged host bind without changing the relay's port registration.
   const u32 requested_host_port = native_name.sin_port;
+  bool bound = bound_requested_port;
   if (online && !bound_requested_port && requested_host_port > 0 && requested_host_port < 1024 &&
       IsValidNameLength(namelen) && CallError(*socket) == kWSAEACCES) {
     native_name.sin_port = static_cast<u16>(requested_host_port + 10000);
     REXXAM_WARN("NetDll_bind: the host refused privileged port {}, remapping to port {}",
                 requested_host_port, requested_host_port + 10000);
     status = socket->Bind(&native_name, namelen);
+    bound = !kernel::XFAILED(status);
   }
   if (kernel::XFAILED(status) && !online) {
     CurrentThread().SetLastError(IsValidNameLength(namelen) ? CallError(*socket) : kWSAEFAULT);
@@ -1277,8 +1278,12 @@ u32 NetDll_bind_entry([[maybe_unused]] u32 caller, u32 socket_handle, GuestPtrT<
   }
 
   if (online) {
-    // A failed online bind is not an error for the title: the relay carries its traffic.
-    const u16 port = bound_requested_port ? socket->GetBoundPort() : u16{0};
+    // A failed online bind is not an error for the title: the relay carries its traffic. The
+    // title keeps the port it asked for after a privileged retry or failed host bind, so
+    // getsockname, the relay registration, XNADDR and the session info all name that port.
+    const u16 port = requested_host_port != 0 ? static_cast<u16>(requested_host_port)
+                                              : (bound ? socket->GetBoundPort() : u16{0});
+    socket->guest_port.store(port);
     auto& client = OnlineClient::Get();
     PushGamertag(client);
     socket->online_registered = true;
@@ -1303,14 +1308,26 @@ u32 NetDll_getsockname_entry([[maybe_unused]] u32 caller, u32 socket_handle,
   // The address is INADDR_ANY, as in v0.11, offline too: the loopback bind in NetDll_bind is a host
   // detail the title must not see, and the title never asked for 127.0.0.1. Online the title reads
   // its own address from here, and it is the relay virtual ip (MCLA).
+  const bool online = OnlineClient::Enabled();
+  const u16 title_port = online ? socket->guest_port.load() : u16{0};
   N_XSOCKADDR native_name;
   kernel::X_STATUS status = socket->GetName(&native_name);
+  if (online && title_port != 0 && kernel::XFAILED(status)) {
+    // The host bind failed online, but the title still keeps its port for the relay and title.
+    std::memset(&native_name, 0, sizeof(native_name));
+    native_name.address_family = static_cast<u16>(kXAFInet);
+    status = kernel::X_STATUS_SUCCESS;
+  }
   if (kernel::XFAILED(status)) {
     CurrentThread().SetLastError(
         status == kernel::X_STATUS_INVALID_PARAMETER_1 ? kWSAEINVAL : CallError(*socket));
     return -1;
   }
-  if (OnlineClient::Enabled()) {
+  if (online) {
+    if (title_port != 0) {
+      const u16 port = htons(title_port);
+      std::memcpy(native_name.sa_data, &port, sizeof(port));
+    }
     // sa_data holds the port, then the address, both in network order.
     const u32 virtual_ip = htonl(OnlineClient::Get().virtual_ip());
     std::memcpy(native_name.sa_data + sizeof(u16), &virtual_ip, sizeof(virtual_ip));

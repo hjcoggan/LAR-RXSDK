@@ -176,6 +176,11 @@ struct SocketObject final : kernel::IXAMObject {
   std::atomic<u32> event_handle = 0;
   /** True once the MCLA online client holds this socket in its port table. */
   std::atomic<bool> online_registered = false;
+  /**
+   * Title-visible port of an online bind. It is the port the title asked for after a privileged
+   * retry or a failed host bind, 0 when the native bound port is what the title sees.
+   */
+  std::atomic<u16> guest_port{0};
   /** Guards relay_queue. */
   mutable std::mutex relay_mutex;
   /** The datagrams the online client queued, oldest first. */

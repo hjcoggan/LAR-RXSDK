@@ -11,13 +11,18 @@
 #include "rex_test.h"
 #include <rex/kernel/object/object_table.h>
 
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <memory>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "xam/mcla_online.h"
+#include "xam/mcla_online_protocol.h"
 #include "xam/socket_object.h"
 
 #if REX_PLATFORM_WIN32
@@ -1696,5 +1701,559 @@ REX_TEST_CASE("net: XNetXnAddrToInAddr writes the online address, else the LAN a
 
     c.Store32(xn_addr, 0);
     CHECK(c.XAM("NetDll_XNetXnAddrToInAddr", {0, xn_addr, 0, in_addr}) != 0);
+  });
+}
+
+namespace mo = rex::xam::mclaonline;
+
+namespace {
+
+template <typename Predicate>
+bool WaitUntil(Predicate predicate,
+               std::chrono::milliseconds limit = std::chrono::milliseconds(2000)) {
+  const auto end = std::chrono::steady_clock::now() + limit;
+  while (std::chrono::steady_clock::now() < end) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return predicate();
+}
+
+// A stand-in relay that answers kRegister with an ack and can send kRelayDeliver packets.
+class OnlineTestRelay {
+ public:
+  explicit OnlineTestRelay(uint32_t virtual_ip = 0x0A000001) : virtual_ip_(virtual_ip) {
+    sock_ = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    REQUIRE(sock_.IsValid());
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(sock_.Bind(reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    i32 len = sizeof(addr);
+    REQUIRE(sock_.GetLocalName(reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    port_ = ntohs(addr.sin_port);
+    event_ = rex::platform::Event::CreateManualResetEvent(false);
+    REQUIRE(event_ != nullptr);
+    REQUIRE(sock_.Prepare(event_.get()) == 0);
+    thread_ = std::thread([this] { Loop(); });
+  }
+
+  ~OnlineTestRelay() {
+    run_.store(false);
+    if (event_) {
+      event_->Set();
+    }
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  std::string Address() const { return "127.0.0.1:" + std::to_string(port_); }
+
+  size_t Registers() const { return registers_.load(); }
+
+  bool SendRelayDeliver(uint32_t src_vip, uint16_t src_port, const void* inner, uint16_t len) {
+    std::vector<uint8_t> packet(sizeof(mo::RelayMsg) + len);
+    mo::RelayMsg msg{};
+    msg.hdr.magic = mo::kMagic;
+    msg.hdr.version = mo::kProtocolVersion;
+    msg.hdr.type = static_cast<uint8_t>(mo::MsgType::kRelayDeliver);
+    msg.addr = src_vip;
+    msg.src_port = src_port;
+    msg.inner_len = len;
+    std::memcpy(packet.data(), &msg, sizeof(msg));
+    if (len) {
+      std::memcpy(packet.data() + sizeof(msg), inner, len);
+    }
+    return SendToClient(packet.data(), packet.size());
+  }
+
+ private:
+  bool SendToClient(const void* data, size_t len) {
+    sockaddr_in target{};
+    i32 target_len = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!have_client_) {
+        return false;
+      }
+      target = client_addr_;
+      target_len = client_addr_len_;
+    }
+    const i32 sent = sock_.SendTo(data, static_cast<i32>(len), 0,
+                                  reinterpret_cast<const sockaddr*>(&target), target_len);
+    return sent == static_cast<i32>(len);
+  }
+
+  void Loop() {
+    uint8_t buf[2048];
+    const rex::platform::SocketWait wait{sock_.GetHandle(), event_.get(),
+                                         rex::platform::SocketReady::kRead};
+    while (run_.load()) {
+      const rex::platform::WaitResult result =
+          rex::platform::WaitSockets({&wait, 1}, false, std::chrono::milliseconds(50));
+      if (!run_.load()) {
+        break;
+      }
+      if (result != rex::platform::WaitResult::kSuccess) {
+        continue;
+      }
+      while (run_.load()) {
+        sockaddr_in from{};
+        i32 from_len = sizeof(from);
+        const i32 n = sock_.RecvFrom(buf, static_cast<i32>(sizeof(buf)), 0,
+                                     reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n < 0) {
+          break;
+        }
+        HandlePacket(buf, n, from, from_len);
+      }
+    }
+  }
+
+  void HandlePacket(const uint8_t* buf, i32 n, const sockaddr_in& from, i32 from_len) {
+    if (n < static_cast<i32>(sizeof(mo::MsgHeader))) {
+      return;
+    }
+    mo::MsgHeader header;
+    std::memcpy(&header, buf, sizeof(header));
+    if (header.magic != mo::kMagic || header.version != mo::kProtocolVersion) {
+      return;
+    }
+    if (header.type != static_cast<uint8_t>(mo::MsgType::kRegister)) {
+      return;
+    }
+    uint64_t session_id = 0;
+    if (n >= static_cast<i32>(sizeof(mo::RegisterMsg))) {
+      mo::RegisterMsg msg;
+      std::memcpy(&msg, buf, sizeof(msg));
+      session_id = msg.session.session_id;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      client_addr_ = from;
+      client_addr_len_ = from_len;
+      have_client_ = true;
+    }
+    mo::RegisterMsg ack{};
+    ack.hdr.magic = mo::kMagic;
+    ack.hdr.version = mo::kProtocolVersion;
+    ack.hdr.type = static_cast<uint8_t>(mo::MsgType::kRegisterAck);
+    ack.session.session_id = session_id;
+    ack.session.virtual_ip = virtual_ip_;
+    sock_.SendTo(&ack, sizeof(ack), 0, reinterpret_cast<const sockaddr*>(&from), from_len);
+    registers_.fetch_add(1);
+  }
+
+  rex::platform::Socket sock_;
+  std::unique_ptr<rex::platform::Event> event_;
+  uint16_t port_ = 0;
+  uint32_t virtual_ip_;
+  std::atomic<bool> run_{true};
+  std::thread thread_;
+  mutable std::mutex mutex_;
+  sockaddr_in client_addr_{};
+  i32 client_addr_len_ = 0;
+  bool have_client_ = false;
+  std::atomic<size_t> registers_{0};
+};
+
+// Enables online play and points the client at a relay, then shuts the client down and puts the
+// settings back at the end of the test.
+struct OnlineSettingsScope {
+  explicit OnlineSettingsScope(const std::string& server = {}) {
+    auto& settings = rex::xam::GetOnlineSettings();
+    enable_before_ = settings.enable.Get();
+    server_before_ = settings.server.Get();
+    port_before_ = settings.port.Get();
+    timeout_before_ = settings.connect_timeout_ms.Get();
+    REQUIRE(settings.enable.Set(true));
+    if (!server.empty()) {
+      REQUIRE(settings.server.Set(server));
+    }
+  }
+  ~OnlineSettingsScope() {
+    auto& client = rex::xam::OnlineClient::Get();
+    client.OnSocketsShutdown();
+    client.Shutdown();
+    auto& settings = rex::xam::GetOnlineSettings();
+    (void)settings.enable.Set(enable_before_);
+    (void)settings.server.Set(server_before_);
+    (void)settings.port.Set(port_before_);
+    (void)settings.connect_timeout_ms.Set(timeout_before_);
+  }
+  bool enable_before_ = false;
+  std::string server_before_;
+  i32 port_before_ = 0;
+  i32 timeout_before_ = 3000;
+};
+
+// Checks that the title-visible port agrees across getsockname, the client's advertised game
+// port, XNetGetTitleXnAddr, XGI session info and the relay delivery lookup.
+void CheckOnlineTitlePort(Caller& c, OnlineTestRelay& relay, u32 socket, u16 expected_port) {
+  CHECK(PortOf(c, socket) == expected_port);
+  auto& client = rex::xam::OnlineClient::Get();
+  CHECK(client.game_port() == expected_port);
+
+  const u32 address = c.Alloc(36);
+  const u32 status = c.XAM("NetDll_XNetGetTitleXnAddr", {0, address});
+  CHECK((status & 0x80u) != 0);
+  CHECK((c.Load32(address + 8) >> 16) == expected_port);
+
+  const u32 session_ptr = c.Alloc(4);
+  const u32 session_info = c.Alloc(60);
+  const u32 args = c.Alloc(28);
+  c.Store32(args + 0, session_ptr);
+  c.Store32(args + 4, 1);
+  c.Store32(args + 8, 16);
+  c.Store32(args + 12, 8);
+  c.Store32(args + 16, 0);
+  c.Store32(args + 20, session_info);
+  c.Store32(args + 24, 0);
+  CHECK(c.XAM("XMsgInProcessCall", {0xFB, 0x000B0010, args, 28}) == 0);
+  CHECK((c.Load32(session_info + 16) >> 16) == expected_port);
+
+  REQUIRE(WaitUntil([&] { return relay.Registers() >= 1; }));
+  Nonblocking(c, socket);
+  const u8 inner[] = {0x5A, 0xA5, 0x01};
+  REQUIRE(relay.SendRelayDeliver(0x0A000077, expected_port, inner, sizeof(inner)));
+  const u32 buffer = c.Alloc(16);
+  const u32 from = c.Alloc(16);
+  const u32 from_len = c.Alloc(4);
+  c.Store32(from_len, 16);
+  u32 received = kSocketError;
+  for (int attempt = 0; attempt < 400 && received == kSocketError; ++attempt) {
+    received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len});
+    if (received == kSocketError) {
+      const u32 error = c.XAM("NetDll_WSAGetLastError");
+      CHECK((error == kWSAEWOULDBLOCK || error == kWSAEINVAL));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  CHECK(received == sizeof(inner));
+  if (received == sizeof(inner)) {
+    CHECK(c.Load32(buffer) >> 8 == 0x5AA501);
+    CHECK((c.Load32(from) >> 16) == 2);
+    CHECK((c.Load32(from) & 0xFFFF) == expected_port);
+    CHECK(c.Load32(from + 4) == 0x0A000077);
+  }
+}
+
+void CheckUnmatchedRelayPortDropped(Caller& c, OnlineTestRelay& relay, u32 socket,
+                                    uint16_t ignored_port) {
+  const u8 inner[] = {0x77};
+  REQUIRE(relay.SendRelayDeliver(0x0A000078, ignored_port, inner, sizeof(inner)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const u32 buffer = c.Alloc(16);
+  const u32 received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, 0, 0});
+  CHECK(received == kSocketError);
+  const u32 error = c.XAM("NetDll_WSAGetLastError");
+  CHECK((error == kWSAEWOULDBLOCK || error == kWSAEINVAL));
+}
+
+struct PendingReceiveSetup {
+  u32 buffers = 0;
+  u32 bytes = 0;
+  u32 flags = 0;
+  u32 from = 0;
+  u32 from_len = 0;
+  u32 overlapped = 0;
+  u32 event = 0;
+};
+
+PendingReceiveSetup PreparePendingReceive(Caller& c) {
+  PendingReceiveSetup r;
+  r.buffers = SingleBuffer(c, 16);
+  r.bytes = c.Alloc(4);
+  c.Store32(r.bytes, kUntouched);
+  r.flags = c.Alloc(4);
+  c.Store32(r.flags, kUntouched);
+  r.from = c.Alloc(16);
+  for (u32 offset = 0; offset < 16; offset += 4) {
+    c.Store32(r.from + offset, kUntouched);
+  }
+  r.from_len = c.Alloc(4);
+  c.Store32(r.from_len, 16);
+  r.event = c.XAM("NetDll_WSACreateEvent");
+  REQUIRE(r.event != 0);
+  r.overlapped = c.Alloc(20);
+  c.Store32(r.overlapped + 16, r.event);
+  return r;
+}
+
+u32 StartPendingOnSocket(Caller& c, u32 socket, const PendingReceiveSetup& r) {
+  return LastErrorOf(
+      c, "NetDll_WSARecvFrom",
+      {0, socket, r.buffers, 1, r.bytes, r.flags, r.from, r.from_len, r.overlapped, 0});
+}
+
+}  // namespace
+
+REX_TEST_CASE("net: an online bind that remaps a privileged port keeps the title port",
+              "[kernel][net][online]") {
+  KernelFixture fixture;
+  bool host_allows = true;
+  fixture.RunOnGuestThread([&host_allows](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    host_allows = HostAllowsBind(kLoopback, 1000);
+    if (host_allows) {
+      CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+      return;
+    }
+    OnlineTestRelay relay;
+    {
+      OnlineSettingsScope scope(relay.Address());
+      const u32 socket = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(socket != kSocketError);
+      REQUIRE(c.XAM("NetDll_bind", {0, socket, LoopbackAddress(c, 1000), 16}) == 0);
+      auto pinned =
+          c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(socket));
+      REQUIRE(pinned);
+      CHECK(pinned->GetBoundPort() == 11000);
+      CheckOnlineTitlePort(c, relay, socket, 1000);
+      CheckUnmatchedRelayPortDropped(c, relay, socket, 2000);
+      pinned = {};
+      CHECK(c.XAM("NetDll_closesocket", {0, socket}) == 0);
+    }
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+  if (host_allows) {
+    SKIP("the host lets this process bind a privileged loopback port");
+  }
+}
+
+REX_TEST_CASE("net: an online bind that fails keeps the title port everywhere",
+              "[kernel][net][online]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    OnlineTestRelay relay;
+    {
+      OnlineSettingsScope scope(relay.Address());
+      const auto nonlocal_address = [&c](u32 port) {
+        const u32 address = c.Alloc(16);
+        c.Store32(address, 0x00020000 | port);
+        c.Store32(address + 4, 0xC0000201);  // 192.0.2.1, not a local address
+        return address;
+      };
+
+      const u32 first = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(first != kSocketError);
+      REQUIRE(c.XAM("NetDll_bind", {0, first, nonlocal_address(1000), 16}) == 0);
+      auto pinned =
+          c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(first));
+      REQUIRE(pinned);
+      CHECK(pinned->GetBoundPort() == 0);
+      CheckOnlineTitlePort(c, relay, first, 1000);
+      CheckUnmatchedRelayPortDropped(c, relay, first, 2000);
+      pinned = {};
+      CHECK(c.XAM("NetDll_closesocket", {0, first}) == 0);
+
+      // A second failed bind at a port other than the title default shows XNADDR and the session
+      // info carry the port instead of falling back to 1000.
+      const u32 second = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(second != kSocketError);
+      REQUIRE(c.XAM("NetDll_bind", {0, second, nonlocal_address(999), 16}) == 0);
+      CheckOnlineTitlePort(c, relay, second, 999);
+      CHECK(c.XAM("NetDll_closesocket", {0, second}) == 0);
+    }
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: two online UDP sockets can bind the same port", "[kernel][net][online]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    OnlineSettingsScope scope;
+    const u32 first = c.XAM("NetDll_socket", {0, 2, 2, 17});
+    const u32 second = c.XAM("NetDll_socket", {0, 2, 2, 17});
+    REQUIRE(first != kSocketError);
+    REQUIRE(second != kSocketError);
+    const u32 port = BindAny(c, first);
+    REQUIRE(port != 0);
+    REQUIRE(c.XAM("NetDll_bind", {0, second, LoopbackAddress(c, port), 16}) == 0);
+    auto first_socket =
+        c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(first));
+    auto second_socket =
+        c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(second));
+    REQUIRE(first_socket);
+    REQUIRE(second_socket);
+    CHECK(first_socket->GetBoundPort() == port);
+    CHECK(second_socket->GetBoundPort() == port);
+    CHECK(PortOf(c, second) == port);
+    first_socket = {};
+    second_socket = {};
+    CHECK(c.XAM("NetDll_closesocket", {0, first}) == 0);
+    CHECK(c.XAM("NetDll_closesocket", {0, second}) == 0);
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: a relayed datagram is queued on the matching socket and read by recvfrom",
+              "[kernel][net][online]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    OnlineTestRelay relay;
+    {
+      OnlineSettingsScope scope(relay.Address());
+      const u32 socket = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(socket != kSocketError);
+      const u32 port = BindAny(c, socket);
+      REQUIRE(port != 0);
+      Nonblocking(c, socket);
+      REQUIRE(WaitUntil([&] { return relay.Registers() >= 1; }));
+      const u8 inner[] = {0xDE, 0xAD, 0xBE, 0xEF};
+      REQUIRE(relay.SendRelayDeliver(0x0A000042, port, inner, sizeof(inner)));
+      const u32 buffer = c.Alloc(16);
+      const u32 from = c.Alloc(16);
+      const u32 from_len = c.Alloc(4);
+      c.Store32(from_len, 16);
+      u32 received = kSocketError;
+      for (int attempt = 0; attempt < 400 && received == kSocketError; ++attempt) {
+        received = c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len});
+        if (received == kSocketError) {
+          CHECK(c.XAM("NetDll_WSAGetLastError") == kWSAEWOULDBLOCK);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+      }
+      CHECK(received == sizeof(inner));
+      if (received == sizeof(inner)) {
+        CHECK(c.Load32(buffer) == 0xDEADBEEF);
+        CHECK((c.Load32(from) >> 16) == 2);
+        CHECK((c.Load32(from) & 0xFFFF) == port);
+        CHECK(c.Load32(from + 4) == 0x0A000042);
+        CHECK(c.Load32(from_len) == 16);
+      }
+      CHECK(c.XAM("NetDll_closesocket", {0, socket}) == 0);
+    }
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: QueuePacket wakes select once and the next select times out",
+              "[kernel][net][online][select]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    const u32 socket = c.XAM("NetDll_socket", {0, 2, 2, 17});
+    REQUIRE(socket != kSocketError);
+    BindAny(c, socket);
+    Nonblocking(c, socket);
+    auto pinned =
+        c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(socket));
+    REQUIRE(pinned);
+    OnlineSettingsScope scope;
+
+    auto result = std::make_shared<std::atomic<u32>>(kSocketError);
+    const u32 selector = c.Spawn([socket, result](Caller& s) {
+      result->store(s.XAM("NetDll_select", {0, 0, SocketSet(s, {socket}), 0, 0, Timeval(s, 5, 0)}));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const u8 payload[] = {0x11, 0x22, 0x33, 0x44};
+    REQUIRE(pinned->QueuePacket(0x0A000002, 1001, payload, sizeof(payload)));
+    rex::test::Join(c, selector);
+    CHECK(result->load() == 1);
+    CHECK_FALSE(pinned->event->Reset());
+
+    const u32 buffer = c.Alloc(16);
+    const u32 from = c.Alloc(16);
+    const u32 from_len = c.Alloc(4);
+    c.Store32(from_len, 16);
+    CHECK(c.XAM("NetDll_recvfrom", {0, socket, buffer, 16, 0, from, from_len}) == 4);
+    CHECK(c.Load32(buffer) == 0x11223344);
+    CHECK((c.Load32(from) & 0xFFFF) == 1001);
+    CHECK(c.Load32(from + 4) == 0x0A000002);
+
+    const u32 set = SocketSet(c, {socket});
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(c.XAM("NetDll_select", {0, 0, set, 0, 0, Timeval(c, 0, 100000)}) == 0);
+    CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90));
+    pinned = {};
+    CHECK(c.XAM("NetDll_closesocket", {0, socket}) == 0);
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: an overlapped receive leaves the socket event set when closed",
+              "[kernel][net][close]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    const u32 socket = c.XAM("NetDll_socket", {0, 2, 2, 17});
+    REQUIRE(socket != kSocketError);
+    BindAny(c, socket);
+    const PendingReceiveSetup r = PreparePendingReceive(c);
+    CHECK(StartPendingOnSocket(c, socket, r) == kWSAIOPending);
+    auto pinned =
+        c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(socket));
+    REQUIRE(pinned);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(pinned->Cancel());
+    pinned->CancelReceive();
+    CHECK(pinned->event->Set());
+    pinned = {};
+    CHECK(c.Kernel("NtClose", {KernelHandleOf(socket)}) == 0);
+    CHECK(c.XAM("NetDll_WSACloseEvent", {r.event}) == 1);
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
+  });
+}
+
+REX_TEST_CASE("net: a closed socket wakes select and an overlapped receive sharing its event",
+              "[kernel][net][close]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    REQUIRE(c.XAM("NetDll_WSAStartup", {0, 0x0202, c.Alloc(0x200)}) == 0);
+    struct SelectState {
+      std::atomic<bool> started{false};
+      std::atomic<bool> done{false};
+      std::atomic<u32> selected{kSocketError};
+      std::atomic<u32> error{0};
+    };
+    for (int round = 0; round < 12; ++round) {
+      const u32 socket = c.XAM("NetDll_socket", {0, 2, 2, 17});
+      REQUIRE(socket != kSocketError);
+      BindAny(c, socket);
+      const PendingReceiveSetup r = PreparePendingReceive(c);
+      auto state = std::make_shared<SelectState>();
+      const u32 selector = c.Spawn([socket, state](Caller& s) {
+        const u32 readable = s.Alloc(4 + 64 * 4);
+        s.Store32(readable, 1);
+        s.Store32(readable + 4, socket);
+        state->started.store(true);
+        state->selected.store(s.XAM("NetDll_select", {0, 0, readable, 0, 0, 0}));
+        state->error.store(s.XAM("NetDll_WSAGetLastError"));
+        state->done.store(true);
+      });
+      CHECK(StartPendingOnSocket(c, socket, r) == kWSAIOPending);
+      while (!state->started.load()) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      auto pinned =
+          c.GetRuntime().GetObjectTable().Get<rex::xam::SocketObject>(KernelHandleOf(socket));
+      REQUIRE(pinned);
+      CHECK(pinned->Cancel());
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+      while (!state->done.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      const bool timed_out = !state->done.load();
+      if (timed_out) {
+        pinned->event->Set();
+      }
+      rex::test::Join(c, selector);
+      CHECK_FALSE(timed_out);
+      CHECK(state->selected.load() == kSocketError);
+      CHECK(state->error.load() == kWSAEINTR);
+      pinned->CancelReceive();
+      pinned = {};
+      CHECK(c.Kernel("NtClose", {KernelHandleOf(socket)}) == 0);
+      CHECK(c.XAM("NetDll_WSACloseEvent", {r.event}) == 1);
+    }
+    CHECK(c.XAM("NetDll_WSACleanup", {0}) == 0);
   });
 }

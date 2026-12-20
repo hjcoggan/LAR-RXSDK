@@ -25,7 +25,7 @@ using TitleMessageHandler = void (*)(void* context, uint8_t type, const uint8_t*
 REX_XAM_API void SetTitleMessageHandler(TitleMessageHandler handler, void* context);
 
 // False when the type or size is out of range, or the client has no relay that
-// answered it (offline, or a platform without online play). Any thread.
+// answered it (offline, or the server never answered). Any thread.
 REX_XAM_API bool SendTitleMessage(uint8_t type, const void* body, size_t len);
 
 }  // namespace rex::xam

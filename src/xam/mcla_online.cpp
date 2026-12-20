@@ -460,7 +460,7 @@ void OnlineClient::OnBind(SocketObject* match_socket, uint16_t port, bool explic
   // Advertised as the host port: the last port the title asked for. Sockets it opens on a port of the
   // system's choosing (it does so when a session starts) must not replace it: the title keeps its
   // own address from the first bind, and a host answers a joiner only when both agree on it.
-  if (port != 1001 && explicit_port) {
+  if (port != 1001 && explicit_port && port != 0) {
     game_port_ = port;
   }
   SendRegister(hosting_);

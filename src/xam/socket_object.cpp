@@ -217,8 +217,14 @@ void ReceiveWhenReady(const std::stop_token& stop, const SocketObject& sock,
       result.would_block = false;
       result.error = rex::platform::GetSocketError();
       Finish(receive, result);
-      return;
+      break;
     }
+  }
+  if (sock.closed && sock.event) {
+    // Cancel sets the event once, and this thread's wait can consume it on POSIX while other
+    // waiters (select, another receive) share the socket event. Set it again on the closed exit
+    // so every waiter sees the close wake.
+    sock.event->Set();
   }
 }
 
@@ -801,10 +807,8 @@ bool SocketObject::QueuePacket(u32 src_ip, u16 src_port, const u8* buf, size_t l
     packet.src_port = src_port;
     packet.data.assign(buf, buf + len);
   }
-  // Wake a call blocked on the socket. On Windows the wait resets the event again.
-  // CHECK: a manual Set on the WSAEventSelect-bound event ends WaitSockets (select, a blocking
-  // recvfrom, the overlapped receive thread) and WSAEnumNetworkEvents clears it; not run on the
-  // new socket layer. A POSIX wait would keep the event set, but the relay is Windows only.
+  // Wake a call blocked on the socket. WaitSockets resets a reported event on every system, so
+  // the wake ends one wait and later waits sleep until the next packet or close.
   if (event) {
     event->Set();
   }
