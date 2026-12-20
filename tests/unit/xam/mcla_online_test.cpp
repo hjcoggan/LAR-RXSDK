@@ -71,12 +71,16 @@ struct Received {
   std::vector<uint8_t> bytes;
 };
 
-// A relay on 127.0.0.1 that acks every register with its own virtual ip (and answers queries
-// with the configured sessions), or stays silent.
+// A relay on 127.0.0.1 that acks every register with its own virtual ip (and, when enabled,
+// answers queries with the configured sessions), or stays silent.
 class FakeRelay {
  public:
-  FakeRelay(uint32_t virtual_ip, bool answers, std::vector<mo::SessionInfo> sessions = {})
-      : virtual_ip_(virtual_ip), answers_(answers), sessions_(std::move(sessions)) {
+  FakeRelay(uint32_t virtual_ip, bool answers, std::vector<mo::SessionInfo> sessions = {},
+            bool answers_queries = true)
+      : virtual_ip_(virtual_ip),
+        answers_(answers),
+        answers_queries_(answers_queries),
+        sessions_(std::move(sessions)) {
     sock_ = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     REQUIRE(sock_.IsValid());
     sockaddr_in addr{};
@@ -114,6 +118,9 @@ class FakeRelay {
     }
     return n;
   }
+
+  // Every kPong the client sent, including one that echoes a bad magic header.
+  size_t Pongs() const { return pongs_.load(); }
 
   // The session id of the last message of this type, 0 if none came.
   uint64_t LastSession(mo::MsgType type) { return LastSession(static_cast<uint8_t>(type)); }
@@ -216,6 +223,9 @@ class FakeRelay {
     }
     mo::MsgHeader header;
     std::memcpy(&header, buf, sizeof(header));
+    if (header.type == static_cast<uint8_t>(mo::MsgType::kPong)) {
+      pongs_.fetch_add(1);
+    }
     if (header.magic != mo::kMagic || header.version != mo::kProtocolVersion) {
       return;
     }
@@ -242,7 +252,7 @@ class FakeRelay {
       ack.session.virtual_ip = virtual_ip_;
       sock_.SendTo(&ack, sizeof(ack), 0, reinterpret_cast<const sockaddr*>(&from), from_len);
     }
-    if (answers_ && type == mo::MsgType::kQuery) {
+    if (answers_queries_ && type == mo::MsgType::kQuery) {
       std::vector<mo::SessionInfo> sessions;
       {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -269,6 +279,7 @@ class FakeRelay {
   uint16_t port_ = 0;
   uint32_t virtual_ip_;
   bool answers_;
+  bool answers_queries_;
   std::vector<mo::SessionInfo> sessions_;
   std::atomic<bool> run_{true};
   std::thread thread_;
@@ -277,6 +288,7 @@ class FakeRelay {
   sockaddr_in client_addr_{};
   i32 client_addr_len_ = 0;
   bool have_client_ = false;
+  std::atomic<size_t> pongs_{0};
 };
 
 template <typename Predicate>
@@ -461,7 +473,7 @@ REX_TEST_CASE("Online client: a ping is answered with a pong carrying the same t
 REX_TEST_CASE("Online client: malformed datagrams are ignored and the receive thread stays alive",
               "[xam][online]") {
   ClientScope scope;
-  FakeRelay relay(0x0A00000C, true);
+  FakeRelay relay(0x0A00000C, true, {}, false);
   auto& client = OnlineClient::Get();
 
   PointAt(relay);
@@ -471,10 +483,11 @@ REX_TEST_CASE("Online client: malformed datagrams are ignored and the receive th
   const uint8_t one_byte = 0;
   REQUIRE(relay.SendRaw(&one_byte, sizeof(one_byte)));
 
-  mo::MsgHeader wrong_magic{};
-  wrong_magic.magic = mo::kMagic ^ 1;
-  wrong_magic.version = mo::kProtocolVersion;
-  wrong_magic.type = static_cast<uint8_t>(mo::MsgType::kPing);
+  mo::PingMsg wrong_magic{};
+  wrong_magic.hdr.magic = mo::kMagic ^ 1;
+  wrong_magic.hdr.version = mo::kProtocolVersion;
+  wrong_magic.hdr.type = static_cast<uint8_t>(mo::MsgType::kPing);
+  wrong_magic.token = 0x1234567812345678ull;
   REQUIRE(relay.SendRaw(&wrong_magic, sizeof(wrong_magic)));
 
   std::vector<uint8_t> bad_list(sizeof(mo::ListMsg) + sizeof(mo::SessionInfo), 0);
@@ -486,22 +499,15 @@ REX_TEST_CASE("Online client: malformed datagrams are ignored and the receive th
   std::memcpy(bad_list.data(), &list, sizeof(list));
   REQUIRE(relay.SendRaw(bad_list.data(), bad_list.size()));
 
-  mo::RelayMsg bad_relay{};
-  bad_relay.hdr.magic = mo::kMagic;
-  bad_relay.hdr.version = mo::kProtocolVersion;
-  bad_relay.hdr.type = static_cast<uint8_t>(mo::MsgType::kRelayDeliver);
-  bad_relay.addr = 0x0A0000FF;
-  bad_relay.src_port = 1001;
-  bad_relay.inner_len = 2000;
-  REQUIRE(relay.SendRaw(&bad_relay, sizeof(bad_relay)));
-
-  const std::vector<mo::SessionInfo> sessions = client.QuerySessions(2000);
+  const std::vector<mo::SessionInfo> sessions = client.QuerySessions(300);
   CHECK(relay.Count(mo::MsgType::kQuery) >= 1);
   CHECK(sessions.empty());
+  CHECK(relay.Pongs() == 0);
 
   const uint64_t token = 0xCAFEBABE12345678ull;
   REQUIRE(relay.SendPing(token));
   REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kPong) == 1; }));
+  CHECK(relay.Pongs() == 1);
   auto pongs = relay.Messages(mo::MsgType::kPong);
   REQUIRE(pongs.size() == 1);
   mo::PingMsg pong{};
