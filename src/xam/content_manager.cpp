@@ -315,36 +315,6 @@ std::error_code RemoveTree(const std::filesystem::path& path) {
   return ec;
 }
 
-bool IsReadOnlyCopy(const std::filesystem::path& backup_path) {
-#if defined(_WIN32)
-  const auto read_only_file = [](const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-      return false;
-    }
-    const DWORD attributes = GetFileAttributesW(path.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0;
-  };
-  if (read_only_file(backup_path)) {
-    return true;
-  }
-  std::error_code ec;
-  std::filesystem::recursive_directory_iterator it(
-      backup_path, std::filesystem::directory_options::skip_permission_denied, ec);
-  const std::filesystem::recursive_directory_iterator end;
-  while (!ec && it != end) {
-    if (read_only_file(it->path())) {
-      return true;
-    }
-    it.increment(ec);
-  }
-  return static_cast<bool>(ec);
-#else
-  (void)backup_path;
-  return false;
-#endif
-}
-
 bool IsThumbnailName(const std::filesystem::path& path) {
   return rex::string::PathToUTF8(path.filename()) == std::string(detail::kThumbnailFileName);
 }
@@ -1017,24 +987,38 @@ Result<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ReadContentHeaderFile(
 
 Result<void> ContentManager::CreateContent(const std::string_view root_name, u64 xuid,
                                            const kernel::XCONTENT_AGGREGATE_DATA& data) {
-  WaitForInstall(ResolvePackagePath(xuid, data));
-  {
+  const std::filesystem::path package_path = ResolvePackagePath(xuid, data);
+  WaitForInstall(package_path);
+  const auto clear_tracking = [&]() {
     std::lock_guard lock(mutex_);
-    if (open_packages_.count(string::StringKeyIgnoreCase(root_name))) {
+    std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+      return IsSamePackage(kept.package_path, package_path);
+    });
+  };
+  {
+    bool root_open = false;
+    std::lock_guard lock(mutex_);
+    root_open = open_packages_.count(string::StringKeyIgnoreCase(root_name)) != 0;
+    if (root_open) {
+      std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+        return IsSamePackage(kept.package_path, package_path);
+      });
       return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
     }
   }
 
-  auto package_path = ResolvePackagePath(xuid, data);
   std::error_code ec;
   const bool exists = std::filesystem::exists(package_path, ec);
   if (ec) {
+    clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
   if (exists) {
+    clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
   }
   if (!std::filesystem::create_directories(package_path, ec) || ec) {
+    clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
   auto package = ResolvePackage(root_name, xuid, data);
@@ -1043,6 +1027,9 @@ Result<void> ContentManager::CreateContent(const std::string_view root_name, u64
   {
     std::lock_guard lock(mutex_);
     if (open_packages_.count(string::StringKeyIgnoreCase(root_name))) {
+      std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+        return IsSamePackage(kept.package_path, package_path);
+      });
       return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
     }
     open_packages_.emplace(string::StringKeyIgnoreCase::Create(root_name), std::move(package));
@@ -1165,6 +1152,14 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
         kept.package_left = false;
       }
     }
+    bool delete_done = false;
+    const rex::ScopeGuard clear_failed_follow_up([&] {
+      if (!delete_done && follow_up_delete) {
+        std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
+          return IsSamePackage(kept.package_path, package_path);
+        });
+      }
+    });
     install_done_.wait(lock, [&] { return !IsInstalling(package_path); });
 
     if (IsContentOpen(data)) {
@@ -1336,12 +1331,11 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
       };
 
       if (!prepare_trash()) {
-        if (moved_copy || moved_aside) {
+        if (!follow_up_delete) {
           ContentLogError(
-              "content: could not prepare deleted-save trash for saved game '{}'; "
-              "delete refused",
+              "content: could not prepare deleted-save trash for saved game '{}'; delete refused",
               rex::string::PathToUTF8(package_path));
-          rollback_copies();
+          CleanupEmptyTrashDir(trash_dir);
           return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
         }
         ContentLogWarn(
@@ -1437,6 +1431,7 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
     if (!package_removed && !header_removed) {
       return Err(kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
     }
+    delete_done = true;
   }
   NotifyContentChanged();
   return Ok();
@@ -1524,14 +1519,6 @@ void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGAT
     bool old_moved_aside = false;
     const SaveContentsState old_state = SaveContentsOf(backup_path);
     if (old_state != SaveContentsState::kEmpty) {
-      if (IsReadOnlyCopy(backup_path)) {
-        ContentLogWarn(
-            "content: kept copy '{}' of saved game '{}' is read-only; keeping the old copy and "
-            "not keeping a new one",
-            rex::string::PathToUTF8(backup_path), name);
-        track_rewrite(true);
-        return;
-      }
       (void)detail::KeptCopyTestFault("keep:before_rename_old_aside");
       std::error_code aside_ec;
       const bool stale_aside = std::filesystem::exists(replaced_path, aside_ec);

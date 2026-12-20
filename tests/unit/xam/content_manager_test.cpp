@@ -1216,10 +1216,15 @@ REX_TEST_CASE("a kill at each delete step leaves the save or finishes the delete
       const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
       const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
       const auto package = PackagePath(next.GetRoot(), profile, kSavedGameDir, kSaveName);
+      const auto backup = BackupPath(next.GetRoot(), profile, kSavedGameDir, kSaveName);
       if (target == "delete:before_rename_kept_copy" || target == "delete:after_rename_kept_copy" ||
           target == "delete:before_rename_save") {
         CHECK(fs::exists(package));
         CHECK(ReadSave(package) == "current save");
+        if (target == "delete:before_rename_kept_copy") {
+          REQUIRE(fs::exists(backup));
+          CHECK(ReadSave(backup) == "old save");
+        }
       } else {
         CHECK_FALSE(fs::exists(package));
         CHECK_FALSE(manager.HasContent(xuid, data));
@@ -1546,6 +1551,7 @@ REX_TEST_CASE("a stale rewrite entry does not skip the copy on a later delete", 
             [](std::string_view event) { return event == "delete:fail_rename_save"; });
         CHECK_FALSE(manager.DeleteContent(xuid, data).has_value());
       }
+      CHECK_FALSE(manager.HasUnclosedBackups());
       REQUIRE(manager.DeleteContent(xuid, data));
       CHECK_FALSE(fs::exists(package));
       CHECK_FALSE(fs::exists(backup));
@@ -1687,7 +1693,7 @@ REX_TEST_CASE("a held kept copy over three saves keeps the same copy", "[xam][co
   RemoveAllForce(snapshot);
 }
 
-REX_TEST_CASE("a read-only kept copy over three saves keeps the same copy", "[xam][content]") {
+REX_TEST_CASE("a read-only kept copy over three saves rotates with the saves", "[xam][content]") {
 #if !defined(_WIN32)
   SKIP("read-only kept copy attributes are Windows-only");
 #else
@@ -1714,14 +1720,15 @@ REX_TEST_CASE("a read-only kept copy over three saves keeps the same copy", "[xa
       const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
       const auto backup = BackupPath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
       CHECK(ReadSave(package) == std::format("save {}", save - 1));
-      CHECK(ReadSave(backup) == "copy 0");
+      CHECK(ReadSave(backup) == (save == 1 ? "copy 0" : std::format("save {}", save - 2)));
       SetReadOnly(backup);
       SetReadOnly(backup / kSaveName);
       const std::string content = std::format("save {}", save);
       REQUIRE(RewriteSave(c, package, data, content));
       CHECK(ReadSave(package) == content);
-      CHECK(ReadSave(backup) == "copy 0");
+      CHECK(ReadSave(backup) == std::format("save {}", save - 1));
       CHECK_FALSE(fs::exists(ReplacedMarkerOf(backup)));
+      CHECK_FALSE(fs::exists(TrashRootPath(fixture.GetRoot(), profile)));
       CHECK_FALSE(manager.HasUnclosedBackups());
     });
     CopyContents(fixture.GetRoot(), next_snapshot);
@@ -1735,8 +1742,9 @@ REX_TEST_CASE("a read-only kept copy over three saves keeps the same copy", "[xa
     const auto package = PackagePath(final_fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
     const auto backup = BackupPath(final_fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
     CHECK(ReadSave(package) == "save 3");
-    CHECK(ReadSave(backup) == "copy 0");
+    CHECK(ReadSave(backup) == "save 2");
     CHECK_FALSE(fs::exists(ReplacedMarkerOf(backup)));
+    CHECK_FALSE(fs::exists(TrashRootPath(final_fixture.GetRoot(), profile)));
     CHECK_FALSE(manager.HasUnclosedBackups());
   });
   RemoveAllForce(snapshot);
@@ -1838,10 +1846,6 @@ REX_TEST_CASE("each delete gets its own trash folder and start clears read-only 
         }
       }
       CHECK(killed);
-      const auto serials = TrashSerialDirs(fixture.GetRoot(), profile);
-      REQUIRE(serials.size() == 1);
-      CHECK(fs::exists(serials[0] / "copy"));
-      CHECK(fs::exists(serials[0] / "save"));
       REQUIRE(manager.CreateContent("save2", xuid, data));
       WriteSave(package, "retry save");
       REQUIRE(manager.CloseContent("save2"));
@@ -1850,7 +1854,8 @@ REX_TEST_CASE("each delete gets its own trash folder and start clears read-only 
       CHECK_FALSE(fs::exists(backup));
       const auto remaining = TrashSerialDirs(fixture.GetRoot(), profile);
       REQUIRE(remaining.size() == 1);
-      CHECK(remaining[0] == serials[0]);
+      CHECK(fs::exists(remaining[0] / "copy"));
+      CHECK(fs::exists(remaining[0] / "save"));
     });
     CopyContents(fixture.GetRoot(), snapshot);
   }
@@ -1876,6 +1881,123 @@ REX_TEST_CASE("each delete gets its own trash folder and start clears read-only 
     CHECK_FALSE(fs::exists(TrashRootPath(next.GetRoot(), profile)));
     CHECK_FALSE(fs::exists(PackagePath(next.GetRoot(), profile, kSavedGameDir, kSaveName)));
     CHECK_FALSE(fs::exists(BackupPath(next.GetRoot(), profile, kSavedGameDir, kSaveName)));
+  });
+  RemoveAllForce(snapshot);
+}
+
+REX_TEST_CASE("a real delete with an unusable Backups path is refused", "[xam][content]") {
+  const fs::path snapshot = SnapshotPath();
+  std::string profile;
+  {
+    KernelFixture fixture([](const fs::path& root) {
+      const std::string legacy = LegacyProfileDir();
+      WriteSave(PackagePath(root, legacy, kSavedGameDir, kSaveName), "current save");
+      std::ofstream(root / rex::string::to_path(legacy) / kTitleDir / "Backups", std::ios::binary)
+          << "not a folder";
+    });
+    fixture.RunOnGuestThread([&fixture, &profile](Caller& c) {
+      auto& manager = c.GetRuntime().GetContentManager();
+      const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+      const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+      profile = manager.ProfileDirName(xuid);
+      const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+      const auto backups =
+          fixture.GetRoot() / rex::string::to_path(profile) / kTitleDir / "Backups";
+      CHECK_FALSE(manager.DeleteContent(xuid, data).has_value());
+      CHECK(fs::exists(package));
+      CHECK(ReadSave(package) == "current save");
+      CHECK(fs::is_regular_file(backups));
+      CHECK_FALSE(fs::exists(TrashRootPath(fixture.GetRoot(), profile)));
+    });
+    CopyContents(fixture.GetRoot(), snapshot);
+  }
+  KernelFixture next([&snapshot](const fs::path& root) { CopyContents(snapshot, root); });
+  next.RunOnGuestThread([&next, &profile](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+    CHECK(manager.HasContent(xuid, data));
+    CHECK(ReadSave(PackagePath(next.GetRoot(), profile, kSavedGameDir, kSaveName)) ==
+          "current save");
+  });
+  RemoveAllForce(snapshot);
+}
+
+REX_TEST_CASE("a failed create clears the pending kept entry", "[xam][content]") {
+  const fs::path snapshot = SnapshotPath();
+  std::string profile;
+  {
+    KernelFixture fixture([](const fs::path& root) {
+      WriteSave(PackagePath(root, LegacyProfileDir(), kSavedGameDir, kSaveName), "current save");
+    });
+    fixture.RunOnGuestThread([&fixture, &profile](Caller& c) {
+      auto& manager = c.GetRuntime().GetContentManager();
+      const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+      const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+      profile = manager.ProfileDirName(xuid);
+      const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+      const auto backup = BackupPath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+      manager.KeepContentBackup(xuid, data);
+      CHECK(manager.HasUnclosedBackups());
+      CHECK(ReadSave(backup) == "current save");
+      std::ofstream blocker(package, std::ios::binary);
+      blocker << "block";
+      blocker.close();
+      CHECK_FALSE(manager.CreateContent("save", xuid, data).has_value());
+      CHECK_FALSE(manager.HasUnclosedBackups());
+      std::error_code ec;
+      fs::remove(package, ec);
+    });
+    CopyContents(fixture.GetRoot(), snapshot);
+  }
+  KernelFixture next([&snapshot](const fs::path& root) { CopyContents(snapshot, root); });
+  next.RunOnGuestThread([&next, &profile](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+    CHECK(manager.HasContent(xuid, data));
+    CHECK(ReadSave(PackagePath(next.GetRoot(), profile, kSavedGameDir, kSaveName)) ==
+          "current save");
+    CHECK_FALSE(fs::exists(BackupPath(next.GetRoot(), profile, kSavedGameDir, kSaveName)));
+  });
+  RemoveAllForce(snapshot);
+}
+
+REX_TEST_CASE("XamContentCreateInternal overwrites in place when Backups is a plain file",
+              "[xam][content]") {
+  const fs::path snapshot = SnapshotPath();
+  std::string profile;
+  {
+    KernelFixture fixture([](const fs::path& root) {
+      const std::string legacy = LegacyProfileDir();
+      WriteSave(PackagePath(root, legacy, kSavedGameDir, kSaveName), "old save");
+      std::ofstream(root / rex::string::to_path(legacy) / kTitleDir / "Backups", std::ios::binary)
+          << "not a folder";
+    });
+    fixture.RunOnGuestThread([&fixture, &profile](Caller& c) {
+      auto& manager = c.GetRuntime().GetContentManager();
+      const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+      profile = manager.ProfileDirName(xuid);
+      const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+      const auto backups =
+          fixture.GetRoot() / rex::string::to_path(profile) / kTitleDir / "Backups";
+      CHECK(CreateAlways(c) == 0);
+      CHECK(fs::is_directory(package));
+      WriteSave(package, "new save");
+      REQUIRE(manager.CloseContent("save"));
+      CHECK(ReadSave(package) == "new save");
+      CHECK(fs::is_regular_file(backups));
+      CHECK_FALSE(manager.HasUnclosedBackups());
+    });
+    CopyContents(fixture.GetRoot(), snapshot);
+  }
+  KernelFixture next([&snapshot](const fs::path& root) { CopyContents(snapshot, root); });
+  next.RunOnGuestThread([&next, &profile](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+    CHECK(manager.HasContent(xuid, data));
+    CHECK(ReadSave(PackagePath(next.GetRoot(), profile, kSavedGameDir, kSaveName)) == "new save");
   });
   RemoveAllForce(snapshot);
 }
