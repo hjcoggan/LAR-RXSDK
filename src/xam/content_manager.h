@@ -14,6 +14,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -44,6 +45,11 @@ namespace rex::xam {
 namespace detail {
 
 inline constexpr std::string_view kThumbnailFileName = "__thumbnail.png";
+
+/** Test-only fault hook: return true to force a named operation to fail; throw to stop there. */
+using KeptCopyTestHook = std::function<bool(std::string_view)>;
+void SetKeptCopyTestHook(KeptCopyTestHook hook);
+bool KeptCopyTestFault(std::string_view event);
 
 inline constexpr std::string_view kGameContentHeaderDirName = "Headers";
 
