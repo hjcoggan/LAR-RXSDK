@@ -136,13 +136,12 @@ class IContentManager : public NonCopyable {
                                                    const kernel::XCONTENT_AGGREGATE_DATA& data) = 0;
 
   /**
-   * For a saved game that is about to be rewritten from nothing (CREATE_ALWAYS and
-   * TRUNCATE_EXISTING delete the package first): moves the package to
-   * Backups/<content type>/<name> beside it, with an empty <name>.inprogress file next to it, and
-   * keeps it until the title closes the new package, which is when the save is complete. A save
-   * that never gets there (a crash, the process killed) is put back when the next content manager
-   * is made. Best effort: when the package cannot be kept aside it is left where it is, for the
-   * caller to delete as before. Other content types are left alone.
+   * For a saved game that is about to be rewritten: keeps the newest previous version of the
+   * package in Backups/<content type>/<name> beside it. The copy is kept when the title closes the
+   * new package; when old copies cannot be removed or replaced, the old copy is kept and no new
+   * one is made. At the next start a kept copy is put back only when the save is missing; an
+   * existing save is never replaced. Best effort: a kept copy that cannot be written, replaced or
+   * removed never fails the save. Other content types are left alone.
    */
   virtual void KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) = 0;
 

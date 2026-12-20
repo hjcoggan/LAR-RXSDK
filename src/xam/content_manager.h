@@ -150,7 +150,7 @@ class ContentManager final : public rex::xam::IContentManager {
     bool enabled = true;
   };
 
-  /** A saved game KeepContentBackup moved aside, until the title closes the new package. */
+  /** A saved game KeepContentBackup kept aside while the title rewrites it. */
   struct KeptBackup {
     std::filesystem::path package_path;
     std::filesystem::path backup_path;
@@ -189,8 +189,8 @@ class ContentManager final : public rex::xam::IContentManager {
 
   std::unique_ptr<ContentPackage> DetachPackage(const std::string_view root_name);
 
-  /** Drops what KeepContentBackup kept for a package the title closed. */
-  void DropKeptBackup(const std::filesystem::path& package_path);
+  /** Completes the kept copy of a package the title closed; the copy stays as its backup. */
+  void FinishKeptBackup(const std::filesystem::path& package_path);
 
   /** Puts back the saved games a previous run left half written. Runs once at construction. */
   void RestoreInterruptedSaves();
