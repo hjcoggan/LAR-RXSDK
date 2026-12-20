@@ -9,22 +9,24 @@
 // Gated entirely by the `mcla_online.enable` setting (old name
 // `mcla_online_enable`, still accepted in config files).
 //
-// The relay connection itself is Windows only today (the control socket and its
-// threads are compiled out elsewhere, so the server never answers and the
-// setting turns itself off on the first XNetGetTitleXnAddr).
+// The relay connection uses the SDK's portable socket layer and runs on
+// Windows, Linux and macOS.
 
 #pragma once
 
 #include "xam/mcla_online_protocol.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include <rex/platform/socket.h>
 #include <rex/result.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -160,16 +162,19 @@ class OnlineClient {
 
   void RecvLoop();
   void HeartbeatLoop();
+  void ShutdownLocked();
   void FillSession(mclaonline::SessionInfo& s, bool is_host) const;
   void SendRegister(bool is_host);
   void SendQuery();
+  // Sends one datagram on the control socket. The caller holds mutex_.
   bool SendRaw(const void* data, int len);
 
   std::mutex start_mutex_;
   std::mutex mutex_;
   std::string endpoint_;  // the settings the running client connected with
   std::string deferred_endpoint_;  // a changed server already logged as waiting for the sockets
-  uintptr_t control_sock_ = ~uintptr_t(0);
+  rex::platform::Socket control_sock_;
+  std::unique_ptr<rex::platform::Event> stop_event_;
   bool started_ = false;
   bool connection_checked_ = false;
   bool server_online_ = false;
@@ -201,13 +206,11 @@ class OnlineClient {
   // Session list received from server kList response.
   std::vector<mclaonline::SessionInfo> sessions_;
   std::condition_variable sessions_cv_;
-  // sessions_ready_ and run_ are used only by the Windows implementation. Elsewhere the client is
-  // a stub, and clang's -Wunused-private-field would stop a -Werror build.
-  [[maybe_unused]] bool sessions_ready_ = false;
+  bool sessions_ready_ = false;
 
   std::thread recv_thread_;
   std::thread heartbeat_thread_;
-  [[maybe_unused]] volatile bool run_ = false;
+  std::atomic<bool> run_{false};
 };
 
 }  // namespace rex::xam

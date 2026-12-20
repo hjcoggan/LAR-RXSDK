@@ -3,7 +3,8 @@
 #include "xam/mcla_online.h"
 #include "xam/mcla_online_protocol.h"
 
-#include <rex/platform.h>  // REX_PLATFORM_WIN32
+#include <rex/platform.h>
+#include <rex/platform/socket.h>
 #include <rex/xam/title_channel.h>
 
 #include "xam/categories.h"
@@ -16,12 +17,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if REX_PLATFORM_WIN32
+#include <process.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
 #endif
 
 namespace rex::xam {
@@ -31,20 +41,55 @@ using namespace mclaonline;
 namespace {
 
 // The title's handler. Its own lock, held across the call, so a removal waits
-// for a call in progress. Only the Windows relay delivers messages, so on other
-// platforms the handler is stored and never read.
+// for a call in progress.
 std::mutex g_title_mutex;
-[[maybe_unused]] TitleMessageHandler g_title_handler = nullptr;
-[[maybe_unused]] void* g_title_context = nullptr;
+TitleMessageHandler g_title_handler = nullptr;
+void* g_title_context = nullptr;
 
-#if REX_PLATFORM_WIN32
 void DeliverTitleMessage(uint8_t type, const uint8_t* body, size_t len) {
   std::lock_guard<std::mutex> lock(g_title_mutex);
   if (g_title_handler) {
     g_title_handler(g_title_context, type, body, len);
   }
 }
+
+#if REX_PLATFORM_WIN32
+// Winsock needs starting before the first socket call. The title's own startup
+// does this too; doing it here as well covers callers that arrive earlier and
+// host tests. No matching cleanup: the socket layer stays usable for the
+// process lifetime.
+void EnsureWinsock() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    WSADATA data{};
+    WSAStartup(MAKEWORD(2, 2), &data);
+  });
+}
+#else
+void EnsureWinsock() {}
 #endif
+
+// A nonzero session id from the process id, a steady clock and OS entropy, so
+// two machines starting at the same moment do not collide.
+uint64_t MakeSessionId() {
+#if REX_PLATFORM_WIN32
+  const uint64_t pid = static_cast<uint64_t>(_getpid());
+#else
+  const uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+  std::random_device random;
+  const uint64_t entropy =
+      (static_cast<uint64_t>(random()) << 32) ^ static_cast<uint64_t>(random());
+  const uint64_t clock = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+  uint64_t id = (pid << 32) ^ clock ^ entropy ^ 0x4D434C41ull;  // MCLA Magic
+  if (id == 0) {
+    id = 1;
+  }
+  return id;
+}
 
 }  // namespace
 
@@ -117,7 +162,6 @@ static void FillHeader(MsgHeader& h, MsgType type) {
   h.type = static_cast<uint8_t>(type);
 }
 
-#if REX_PLATFORM_WIN32
 // How long a server that never answered is left alone after a caller gave up on
 // it, before the next ask connects to it again.
 constexpr uint32_t kSilentRetryMs = 1000;
@@ -126,10 +170,8 @@ constexpr uint32_t kSilentRetryMs = 1000;
 static std::string ConfiguredEndpoint() {
   return GetOnlineSettings().server.Get() + "|" + std::to_string(GetOnlineSettings().port.Get());
 }
-#endif
 
 void OnlineClient::EnsureStarted() {
-#if REX_PLATFORM_WIN32
   // One start or restart at a time. Never taken while mutex_ is held.
   std::lock_guard<std::mutex> start_lock(start_mutex_);
   const std::string endpoint = ConfiguredEndpoint();
@@ -175,7 +217,7 @@ void OnlineClient::EnsureStarted() {
     }
   }
   if (restart) {
-    Shutdown();  // joins the threads, which take mutex_
+    ShutdownLocked();  // joins the threads, which take mutex_
     REXXAM_INFO("[mcla-online] restarting the client");
   }
   {
@@ -192,9 +234,10 @@ void OnlineClient::EnsureStarted() {
     fallback_socket_ = nullptr;
     sessions_.clear();
     sessions_ready_ = false;
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) {
-      REXXAM_ERROR("[mcla-online] control socket() failed: {}", WSAGetLastError());
+    EnsureWinsock();
+    rex::platform::Socket sock = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (!sock.IsValid()) {
+      REXXAM_ERROR("[mcla-online] control socket() failed: {}", rex::platform::GetSocketError());
       return;
     }
     sockaddr_in srv{};
@@ -232,16 +275,25 @@ void OnlineClient::EnsureStarted() {
       }
       REXXAM_INFO("[mcla-online] server {}:{}", host, port);
     }
-    if (connect(s, reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) == SOCKET_ERROR) {
-      REXXAM_ERROR("[mcla-online] control connect() failed: {}", WSAGetLastError());
-      closesocket(s);
+    if (sock.Connect(reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) != 0) {
+      REXXAM_ERROR("[mcla-online] control connect() failed: {}", rex::platform::GetSocketError());
       return;
     }
-    control_sock_ = static_cast<uintptr_t>(s);
-    session_id_ = (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
-                  (GetTickCount64() & 0xFFFFFFFFull) ^ 0x4D434C41ull;  // MCLA Magic
+    auto stop_event = rex::platform::Event::CreateManualResetEvent(false);
+    if (!stop_event) {
+      REXXAM_ERROR("[mcla-online] control event creation failed");
+      return;
+    }
+    if (sock.Prepare(stop_event.get()) != 0) {
+      REXXAM_ERROR("[mcla-online] control socket prepare failed: {}",
+                   rex::platform::GetSocketError());
+      return;
+    }
+    control_sock_ = std::move(sock);
+    stop_event_ = std::move(stop_event);
+    session_id_ = MakeSessionId();
     started_ = true;
-    run_ = true;
+    run_.store(true);
     connection_checked_ = false;
     server_online_ = false;
     startup_time_ms_ = NowMs();
@@ -256,19 +308,20 @@ void OnlineClient::EnsureStarted() {
     SendRegister(hosting_);
   }
   REXXAM_INFO("[mcla-online] client started, session={:016X}", session_id_);
-#endif
 }
 
 void OnlineClient::Shutdown() {
-#if REX_PLATFORM_WIN32
-  run_ = false;
+  std::lock_guard<std::mutex> start_lock(start_mutex_);
+  ShutdownLocked();
+}
+
+void OnlineClient::ShutdownLocked() {
+  run_.store(false);
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (control_sock_ != ~uintptr_t(0)) {
-      closesocket(static_cast<SOCKET>(control_sock_));  // unblocks RecvLoop
-      control_sock_ = ~uintptr_t(0);
+    if (stop_event_) {
+      stop_event_->Set();
     }
-    started_ = false;
   }
   if (recv_thread_.joinable()) {
     recv_thread_.join();
@@ -276,7 +329,10 @@ void OnlineClient::Shutdown() {
   if (heartbeat_thread_.joinable()) {
     heartbeat_thread_.join();
   }
-#endif
+  std::lock_guard<std::mutex> lock(mutex_);
+  control_sock_ = rex::platform::Socket();
+  stop_event_.reset();
+  started_ = false;
 }
 
 bool OnlineClient::SendTitle(uint8_t type, const void* body, size_t len) {
@@ -284,7 +340,6 @@ bool OnlineClient::SendTitle(uint8_t type, const void* body, size_t len) {
       (len && !body)) {
     return false;
   }
-#if REX_PLATFORM_WIN32
   uint8_t packet[sizeof(MsgHeader) + kTitleMessageMaxBody];
   MsgHeader header{};
   FillHeader(header, static_cast<MsgType>(type));
@@ -293,27 +348,18 @@ bool OnlineClient::SendTitle(uint8_t type, const void* body, size_t len) {
     std::memcpy(packet + sizeof(header), body, len);
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!server_online_ || control_sock_ == ~uintptr_t(0)) {
+  if (!server_online_ || !control_sock_.IsValid()) {
     return false;
   }
   return SendRaw(packet, static_cast<int>(sizeof(header) + len));
-#else
-  return false;
-#endif
 }
 
 bool OnlineClient::SendRaw(const void* data, int len) {
-#if REX_PLATFORM_WIN32
-  if (control_sock_ == ~uintptr_t(0)) {
+  if (!control_sock_.IsValid()) {
     return false;
   }
-  return send(static_cast<SOCKET>(control_sock_), reinterpret_cast<const char*>(data), len, 0) ==
-         len;
-#else
-  (void)data;
-  (void)len;
-  return false;
-#endif
+  // One nonblocking send: a full send buffer drops the datagram instead of looping.
+  return control_sock_.Send(data, len, 0) == len;
 }
 
 // Fills the session block shared by kRegister and kHeartbeat. Caller must hold
@@ -398,7 +444,7 @@ void OnlineClient::SendRegister(bool is_host) {
 
 void OnlineClient::Reprobe() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!started_ || control_sock_ == ~uintptr_t(0)) {
+  if (!started_ || !control_sock_.IsValid()) {
     return;
   }
   SendRegister(hosting_);
@@ -458,7 +504,7 @@ void OnlineClient::RegisterHost(uint32_t gamemode, uint32_t map, uint8_t max_pla
 
 void OnlineClient::Unregister() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (control_sock_ == ~uintptr_t(0)) {
+  if (!control_sock_.IsValid()) {
     return;
   }
   RegisterMsg msg{};
@@ -475,7 +521,6 @@ void OnlineClient::SendQuery() {
 }
 
 std::vector<SessionInfo> OnlineClient::QuerySessions(int timeout_ms) {
-#if REX_PLATFORM_WIN32
   EnsureStarted();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -488,159 +533,182 @@ std::vector<SessionInfo> OnlineClient::QuerySessions(int timeout_ms) {
                           [this] { return sessions_ready_; });
     return sessions_;
   }
-#else
-  (void)timeout_ms;
-  return {};
-#endif
 }
 
 void OnlineClient::SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* data, uint16_t len) {
-#if REX_PLATFORM_WIN32
   if (len > kMaxInner) {
     len = kMaxInner;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (control_sock_ == ~uintptr_t(0)) {
+  if (!control_sock_.IsValid()) {
     return;
   }
   uint8_t buf[sizeof(RelayMsg) + kMaxInner];
-  auto* rm = reinterpret_cast<RelayMsg*>(buf);
-  FillHeader(rm->hdr, MsgType::kRelay);
-  rm->addr = dest_vip;  // 0 = broadcast
-  rm->src_port = port;  // unified deliver-to + source port
-  rm->inner_len = len;
-  std::memcpy(buf + sizeof(RelayMsg), data, len);
+  RelayMsg msg{};
+  FillHeader(msg.hdr, MsgType::kRelay);
+  msg.addr = dest_vip;  // 0 = broadcast
+  msg.src_port = port;  // unified deliver-to + source port
+  msg.inner_len = len;
+  std::memcpy(buf, &msg, sizeof(msg));
+  if (len) {
+    std::memcpy(buf + sizeof(RelayMsg), data, len);
+  }
   SendRaw(buf, static_cast<int>(sizeof(RelayMsg) + len));
-#else
-  (void)dest_vip;
-  (void)port;
-  (void)data;
-  (void)len;
-#endif
 }
 
 void OnlineClient::RecvLoop() {
-#if REX_PLATFORM_WIN32
   uint8_t buf[sizeof(RelayMsg) + kMaxInner + 64];
-  while (run_) {
-    SOCKET s;
+  while (run_.load()) {
+    rex::platform::SocketHandle handle = rex::platform::kInvalidSocket;
+    rex::platform::Event* stop_event = nullptr;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (control_sock_ == ~uintptr_t(0)) {
+      if (!control_sock_.IsValid() || !stop_event_) {
         break;
       }
-      s = static_cast<SOCKET>(control_sock_);
+      handle = control_sock_.GetHandle();
+      stop_event = stop_event_.get();
     }
-    int n = recv(s, reinterpret_cast<char*>(buf), sizeof(buf), 0);
-    if (n < static_cast<int>(sizeof(MsgHeader))) {
-      if (n <= 0 && !run_) {
-        break;
-      }
+    const rex::platform::SocketWait wait{handle, stop_event, rex::platform::SocketReady::kRead};
+    const rex::platform::WaitResult waited =
+        rex::platform::WaitSockets({&wait, 1}, false, std::chrono::milliseconds(500));
+    if (!run_.load()) {
+      break;
+    }
+    if (waited == rex::platform::WaitResult::kFailed) {
+      break;
+    }
+    if (waited != rex::platform::WaitResult::kSuccess) {
       continue;
     }
-    auto* hdr = reinterpret_cast<MsgHeader*>(buf);
-    if (hdr->magic != kMagic || hdr->version != kProtocolVersion) {
-      continue;
-    }
-    switch (static_cast<MsgType>(hdr->type)) {
-      case MsgType::kRegisterAck: {
-        if (n >= static_cast<int>(sizeof(RegisterMsg))) {
-          auto* m = reinterpret_cast<RegisterMsg*>(buf);
-          std::lock_guard<std::mutex> lock(mutex_);
-          server_online_ = true;
-          connection_checked_ = true;
-          if (virtual_ip_ == 0) {
-            virtual_ip_ = m->session.virtual_ip;
-            REXXAM_INFO("[mcla-online] assigned virtual ip {}.{}.{}.{}", (virtual_ip_ >> 24) & 0xFF,
-                        (virtual_ip_ >> 16) & 0xFF, (virtual_ip_ >> 8) & 0xFF, virtual_ip_ & 0xFF);
-          }
+    while (run_.load()) {
+      i32 received;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!control_sock_.IsValid()) {
+          return;
         }
+        received = control_sock_.Recv(buf, static_cast<i32>(sizeof(buf)), 0);
+      }
+      if (received < 0) {
+        // A would-block ends the drain; any other socket error is consumed here
+        // and the wait below blocks for the next wake instead of spinning.
         break;
       }
-      case MsgType::kPing: {
-        // Server RTT probe: echo the token straight back as a kPong.
-        if (n >= static_cast<int>(sizeof(PingMsg))) {
-          auto* pm = reinterpret_cast<PingMsg*>(buf);
-          pm->hdr.type = static_cast<uint8_t>(MsgType::kPong);
-          SendRaw(pm, sizeof(PingMsg));
-        }
-        break;
+      if (received < static_cast<i32>(sizeof(MsgHeader))) {
+        continue;
       }
-      case MsgType::kList: {
-        if (n >= static_cast<int>(sizeof(ListMsg))) {
-          auto* lm = reinterpret_cast<ListMsg*>(buf);
-          uint16_t count = lm->count;
-          int expected = static_cast<int>(sizeof(ListMsg) + count * sizeof(SessionInfo));
-          if (n >= expected) {
+      MsgHeader header;
+      std::memcpy(&header, buf, sizeof(header));
+      if (header.magic != kMagic || header.version != kProtocolVersion) {
+        continue;
+      }
+      switch (static_cast<MsgType>(header.type)) {
+        case MsgType::kRegisterAck: {
+          if (received >= static_cast<i32>(sizeof(RegisterMsg))) {
+            RegisterMsg message;
+            std::memcpy(&message, buf, sizeof(message));
             std::lock_guard<std::mutex> lock(mutex_);
-            sessions_.clear();
-            auto* entries = reinterpret_cast<SessionInfo*>(buf + sizeof(ListMsg));
-            for (uint16_t i = 0; i < count; ++i) {
-              sessions_.push_back(entries[i]);
+            server_online_ = true;
+            connection_checked_ = true;
+            if (virtual_ip_ == 0) {
+              virtual_ip_ = message.session.virtual_ip;
+              REXXAM_INFO("[mcla-online] assigned virtual ip {}.{}.{}.{}", (virtual_ip_ >> 24) & 0xFF,
+                          (virtual_ip_ >> 16) & 0xFF, (virtual_ip_ >> 8) & 0xFF, virtual_ip_ & 0xFF);
             }
-            sessions_ready_ = true;
-            REXXAM_INFO("[mcla-online] received session list: {} sessions", count);
-            sessions_cv_.notify_all();
           }
+          break;
         }
-        break;
+        case MsgType::kPing: {
+          // Server RTT probe: echo the token straight back as a kPong.
+          if (received >= static_cast<i32>(sizeof(PingMsg))) {
+            PingMsg message;
+            std::memcpy(&message, buf, sizeof(message));
+            message.hdr.type = static_cast<uint8_t>(MsgType::kPong);
+            std::lock_guard<std::mutex> lock(mutex_);
+            SendRaw(&message, sizeof(message));
+          }
+          break;
+        }
+        case MsgType::kList: {
+          if (received >= static_cast<i32>(sizeof(ListMsg))) {
+            ListMsg message;
+            std::memcpy(&message, buf, sizeof(message));
+            const uint16_t count = message.count;
+            const size_t expected = sizeof(ListMsg) + count * sizeof(SessionInfo);
+            if (received >= static_cast<i32>(expected)) {
+              std::lock_guard<std::mutex> lock(mutex_);
+              sessions_.clear();
+              sessions_.reserve(count);
+              const uint8_t* entries = buf + sizeof(ListMsg);
+              for (uint16_t i = 0; i < count; ++i) {
+                SessionInfo session;
+                std::memcpy(&session, entries + i * sizeof(SessionInfo), sizeof(session));
+                sessions_.push_back(session);
+              }
+              sessions_ready_ = true;
+              REXXAM_INFO("[mcla-online] received session list: {} sessions", count);
+              sessions_cv_.notify_all();
+            }
+          }
+          break;
+        }
+        case MsgType::kRelayDeliver: {
+          if (received >= static_cast<i32>(sizeof(RelayMsg))) {
+            RelayMsg message;
+            std::memcpy(&message, buf, sizeof(message));
+            const uint16_t inner_len = message.inner_len;
+            if (inner_len <= kMaxInner &&
+                received >= static_cast<i32>(sizeof(RelayMsg) + inner_len)) {
+              // Queue the inner packet onto the matching socket so WSARecvFrom
+              // returns it with the sender's virtual ip as the source address. The
+              // lookup and the delivery both run under mutex_: closesocket and the
+              // title's socket shutdown remove the socket under the same lock, so
+              // the socket cannot be destroyed while it is being written to.
+              const uint32_t src_vip = message.addr;
+              const uint16_t src_port = message.src_port;
+              std::lock_guard<std::mutex> lock(mutex_);
+              SocketObject* sock = nullptr;
+              auto it = sockets_by_port_.find(src_port);
+              if (it != sockets_by_port_.end()) {
+                sock = it->second;
+              } else {
+                sock = fallback_socket_;
+              }
+              if (sock) {
+                sock->QueuePacket(src_vip, src_port, buf + sizeof(RelayMsg), inner_len);
+              }
+            }
+          }
+          break;
+        }
+        default:
+          if (header.type >= kTitleMessageFirst && header.type <= kTitleMessageLast) {
+            DeliverTitleMessage(header.type, buf + sizeof(MsgHeader),
+                                static_cast<size_t>(received) - sizeof(MsgHeader));
+          }
+          break;
       }
-      case MsgType::kRelayDeliver: {
-        if (n >= static_cast<int>(sizeof(RelayMsg))) {
-          auto* rm = reinterpret_cast<RelayMsg*>(buf);
-          uint16_t inner_len = rm->inner_len;
-          if (inner_len > kMaxInner || n < static_cast<int>(sizeof(RelayMsg)) + inner_len) {
-            break;
-          }
-          // Queue the inner packet onto the matching socket so WSARecvFrom
-          // returns it with the sender's virtual ip as the source address. The
-          // lookup and the delivery both run under mutex_: closesocket and the
-          // title's socket shutdown remove the socket under the same lock, so
-          // the socket cannot be destroyed while it is being written to.
-          const uint32_t src_vip = rm->addr;
-          const uint16_t src_port = rm->src_port;
-          std::lock_guard<std::mutex> lock(mutex_);
-          SocketObject* sock = nullptr;
-          auto it = sockets_by_port_.find(src_port);
-          if (it != sockets_by_port_.end()) {
-            sock = it->second;
-          } else {
-            sock = fallback_socket_;
-          }
-          if (sock) {
-            sock->QueuePacket(src_vip, src_port, buf + sizeof(RelayMsg), inner_len);
-          }
-        }
-        break;
-      }
-      default:
-        if (hdr->type >= kTitleMessageFirst && hdr->type <= kTitleMessageLast) {
-          DeliverTitleMessage(hdr->type, buf + sizeof(MsgHeader), static_cast<size_t>(n) - sizeof(MsgHeader));
-        }
-        break;
     }
   }
-#endif
 }
 
 void OnlineClient::HeartbeatLoop() {
-#if REX_PLATFORM_WIN32
-  while (run_) {
-    for (int i = 0; i < 50 && run_; ++i) {
+  while (run_.load()) {
+    for (int i = 0; i < 50 && run_.load(); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));  // ~5s
     }
-    if (!run_) {
+    if (!run_.load()) {
       break;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (control_sock_ != ~uintptr_t(0)) {
+    if (control_sock_.IsValid()) {
       RegisterMsg msg{};
       FillHeader(msg.hdr, MsgType::kHeartbeat);
       FillSession(msg.session, hosting_);
       SendRaw(&msg, sizeof(msg));
     }
   }
-#endif
 }
 
 uint16_t OnlineClient::game_port() {

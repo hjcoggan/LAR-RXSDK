@@ -6,27 +6,37 @@
  * does, and records what it receives. The tests point mcla_online.server at it and check when
  * OnlineClient::EnsureStarted connects again: after a change of server while the title has no
  * socket open, not while it has one, and for a server that never answered only once a second has
- * passed since a caller gave up on it.
+ * passed since a caller gave up on it. Other cases cover the relay protocol traffic: pings,
+ * heartbeats, session lists, relay sends, title messages and shutdown.
  *
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
  */
 
-#include <rex/platform.h>
-
-#if REX_PLATFORM_WIN32
-
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include <rex/platform.h>
+#include <rex/platform/socket.h>
+#include <rex/xam/title_channel.h>
+
+#if REX_PLATFORM_WIN32
 #include <winsock2.h>
-#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
 
 #include "rex_test.h"
 
@@ -37,43 +47,66 @@ using rex::xam::GetOnlineSettings;
 using rex::xam::OnlineClient;
 namespace mo = rex::xam::mclaonline;
 
+static_assert(mo::kProtocolVersion == 5);
+static_assert(sizeof(mo::MsgHeader) == 9);
+static_assert(sizeof(mo::SessionProp) == 8);
+static_assert(sizeof(mo::SessionInfo) == 407);
+static_assert(offsetof(mo::SessionInfo, gamertag) == 61);
+static_assert(offsetof(mo::SessionInfo, xuid) == 77);
+static_assert(offsetof(mo::SessionInfo, prop_count) == 85);
+static_assert(offsetof(mo::SessionInfo, props) == 87);
+static_assert(sizeof(mo::RegisterMsg) == 416);
+static_assert(sizeof(mo::QueryMsg) == 9);
+static_assert(sizeof(mo::ListMsg) == 11);
+static_assert(sizeof(mo::PingMsg) == 17);
+static_assert(sizeof(mo::RelayMsg) == 17);
+
 namespace {
 
 using namespace std::chrono_literals;
 
 struct Received {
-  mo::MsgType type;
+  uint8_t type;
   uint64_t session_id;
+  std::vector<uint8_t> bytes;
 };
 
-// A relay on 127.0.0.1 that acks every register with its own virtual ip, or stays silent.
+// A relay on 127.0.0.1 that acks every register with its own virtual ip (and answers queries
+// with the configured sessions), or stays silent.
 class FakeRelay {
  public:
-  FakeRelay(uint32_t virtual_ip, bool answers) : virtual_ip_(virtual_ip), answers_(answers) {
-    sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    REQUIRE(sock_ != INVALID_SOCKET);
+  FakeRelay(uint32_t virtual_ip, bool answers, std::vector<mo::SessionInfo> sessions = {})
+      : virtual_ip_(virtual_ip), answers_(answers), sessions_(std::move(sessions)) {
+    sock_ = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    REQUIRE(sock_.IsValid());
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    REQUIRE(bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-    int len = sizeof(addr);
-    REQUIRE(getsockname(sock_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    REQUIRE(sock_.Bind(reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    i32 len = sizeof(addr);
+    REQUIRE(sock_.GetLocalName(reinterpret_cast<sockaddr*>(&addr), &len) == 0);
     port_ = ntohs(addr.sin_port);
-    DWORD timeout_ms = 50;
-    setsockopt(sock_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms),
-               sizeof(timeout_ms));
+    event_ = rex::platform::Event::CreateManualResetEvent(false);
+    REQUIRE(event_ != nullptr);
+    REQUIRE(sock_.Prepare(event_.get()) == 0);
     thread_ = std::thread([this] { Loop(); });
   }
 
   ~FakeRelay() {
-    run_ = false;
-    thread_.join();
-    closesocket(sock_);
+    run_.store(false);
+    if (event_) {
+      event_->Set();
+    }
+    if (thread_.joinable()) {
+      thread_.join();
+    }
   }
 
   std::string Address() const { return "127.0.0.1:" + std::to_string(port_); }
 
-  size_t Count(mo::MsgType type) {
+  size_t Count(mo::MsgType type) { return Count(static_cast<uint8_t>(type)); }
+
+  size_t Count(uint8_t type) {
     std::lock_guard<std::mutex> lock(mutex_);
     size_t n = 0;
     for (const Received& r : received_) {
@@ -83,7 +116,9 @@ class FakeRelay {
   }
 
   // The session id of the last message of this type, 0 if none came.
-  uint64_t LastSession(mo::MsgType type) {
+  uint64_t LastSession(mo::MsgType type) { return LastSession(static_cast<uint8_t>(type)); }
+
+  uint64_t LastSession(uint8_t type) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = received_.rbegin(); it != received_.rend(); ++it) {
       if (it->type == type) {
@@ -93,54 +128,153 @@ class FakeRelay {
     return 0;
   }
 
+  std::vector<Received> Messages(mo::MsgType type) {
+    return Messages(static_cast<uint8_t>(type));
+  }
+
+  std::vector<Received> Messages(uint8_t type) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Received> found;
+    for (const Received& r : received_) {
+      if (r.type == type) {
+        found.push_back(r);
+      }
+    }
+    return found;
+  }
+
+  bool SendPing(uint64_t token) {
+    mo::PingMsg msg{};
+    msg.hdr.magic = mo::kMagic;
+    msg.hdr.version = mo::kProtocolVersion;
+    msg.hdr.type = static_cast<uint8_t>(mo::MsgType::kPing);
+    msg.token = token;
+    return SendToClient(&msg, sizeof(msg));
+  }
+
+  bool SendTitle(uint8_t type, const void* body, size_t len) {
+    std::vector<uint8_t> packet(sizeof(mo::MsgHeader) + len);
+    mo::MsgHeader header{};
+    header.magic = mo::kMagic;
+    header.version = mo::kProtocolVersion;
+    header.type = type;
+    std::memcpy(packet.data(), &header, sizeof(header));
+    if (len) {
+      std::memcpy(packet.data() + sizeof(header), body, len);
+    }
+    return SendToClient(packet.data(), packet.size());
+  }
+
  private:
+  bool SendToClient(const void* data, size_t len) {
+    sockaddr_in target{};
+    i32 target_len = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!have_client_) {
+        return false;
+      }
+      target = client_addr_;
+      target_len = client_addr_len_;
+    }
+    const i32 sent = sock_.SendTo(data, static_cast<i32>(len), 0,
+                                  reinterpret_cast<const sockaddr*>(&target), target_len);
+    return sent == static_cast<i32>(len);
+  }
+
   void Loop() {
     uint8_t buf[2048];
-    while (run_) {
-      sockaddr_in from{};
-      int from_len = sizeof(from);
-      const int n = recvfrom(sock_, reinterpret_cast<char*>(buf), sizeof(buf), 0,
-                             reinterpret_cast<sockaddr*>(&from), &from_len);
-      if (n < static_cast<int>(sizeof(mo::MsgHeader))) {
+    const rex::platform::SocketWait wait{sock_.GetHandle(), event_.get(),
+                                         rex::platform::SocketReady::kRead};
+    while (run_.load()) {
+      const rex::platform::WaitResult result =
+          rex::platform::WaitSockets({&wait, 1}, false, std::chrono::milliseconds(50));
+      if (!run_.load()) {
+        break;
+      }
+      if (result != rex::platform::WaitResult::kSuccess) {
         continue;
       }
-      mo::MsgHeader header;
-      std::memcpy(&header, buf, sizeof(header));
-      if (header.magic != mo::kMagic || header.version != mo::kProtocolVersion) {
-        continue;
-      }
-      const auto type = static_cast<mo::MsgType>(header.type);
-      uint64_t session_id = 0;
-      if (n >= static_cast<int>(sizeof(mo::RegisterMsg))) {
-        mo::RegisterMsg msg;
-        std::memcpy(&msg, buf, sizeof(msg));
-        session_id = msg.session.session_id;
-      }
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        received_.push_back({type, session_id});
-      }
-      if (answers_ && type == mo::MsgType::kRegister) {
-        mo::RegisterMsg ack{};
-        ack.hdr.magic = mo::kMagic;
-        ack.hdr.version = mo::kProtocolVersion;
-        ack.hdr.type = static_cast<uint8_t>(mo::MsgType::kRegisterAck);
-        ack.session.session_id = session_id;
-        ack.session.virtual_ip = virtual_ip_;
-        sendto(sock_, reinterpret_cast<const char*>(&ack), sizeof(ack), 0,
-               reinterpret_cast<sockaddr*>(&from), from_len);
+      while (run_.load()) {
+        sockaddr_in from{};
+        i32 from_len = sizeof(from);
+        const i32 n = sock_.RecvFrom(buf, static_cast<i32>(sizeof(buf)), 0,
+                                     reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n < 0) {
+          break;
+        }
+        HandlePacket(buf, n, from, from_len);
       }
     }
   }
 
-  SOCKET sock_ = INVALID_SOCKET;
+  void HandlePacket(const uint8_t* buf, i32 n, const sockaddr_in& from, i32 from_len) {
+    if (n < static_cast<i32>(sizeof(mo::MsgHeader))) {
+      return;
+    }
+    mo::MsgHeader header;
+    std::memcpy(&header, buf, sizeof(header));
+    if (header.magic != mo::kMagic || header.version != mo::kProtocolVersion) {
+      return;
+    }
+    uint64_t session_id = 0;
+    if (n >= static_cast<i32>(sizeof(mo::RegisterMsg))) {
+      mo::RegisterMsg msg;
+      std::memcpy(&msg, buf, sizeof(msg));
+      session_id = msg.session.session_id;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      client_addr_ = from;
+      client_addr_len_ = from_len;
+      have_client_ = true;
+      received_.push_back({header.type, session_id, std::vector<uint8_t>(buf, buf + n)});
+    }
+    const auto type = static_cast<mo::MsgType>(header.type);
+    if (answers_ && type == mo::MsgType::kRegister) {
+      mo::RegisterMsg ack{};
+      ack.hdr.magic = mo::kMagic;
+      ack.hdr.version = mo::kProtocolVersion;
+      ack.hdr.type = static_cast<uint8_t>(mo::MsgType::kRegisterAck);
+      ack.session.session_id = session_id;
+      ack.session.virtual_ip = virtual_ip_;
+      sock_.SendTo(&ack, sizeof(ack), 0, reinterpret_cast<const sockaddr*>(&from), from_len);
+    }
+    if (answers_ && type == mo::MsgType::kQuery) {
+      std::vector<mo::SessionInfo> sessions;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sessions = sessions_;
+      }
+      std::vector<uint8_t> packet(sizeof(mo::ListMsg) + sessions.size() * sizeof(mo::SessionInfo));
+      mo::ListMsg list{};
+      list.hdr.magic = mo::kMagic;
+      list.hdr.version = mo::kProtocolVersion;
+      list.hdr.type = static_cast<uint8_t>(mo::MsgType::kList);
+      list.count = static_cast<uint16_t>(sessions.size());
+      std::memcpy(packet.data(), &list, sizeof(list));
+      if (!sessions.empty()) {
+        std::memcpy(packet.data() + sizeof(list), sessions.data(),
+                    sessions.size() * sizeof(mo::SessionInfo));
+      }
+      sock_.SendTo(packet.data(), static_cast<i32>(packet.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&from), from_len);
+    }
+  }
+
+  rex::platform::Socket sock_;
+  std::unique_ptr<rex::platform::Event> event_;
   uint16_t port_ = 0;
   uint32_t virtual_ip_;
   bool answers_;
+  std::vector<mo::SessionInfo> sessions_;
   std::atomic<bool> run_{true};
   std::thread thread_;
   std::mutex mutex_;
   std::vector<Received> received_;
+  sockaddr_in client_addr_{};
+  i32 client_addr_len_ = 0;
+  bool have_client_ = false;
 };
 
 template <typename Predicate>
@@ -158,15 +292,19 @@ bool WaitFor(Predicate predicate, std::chrono::milliseconds limit = 2000ms) {
 // Winsock, the server setting and the client's threads, put back as they were at the end.
 struct ClientScope {
   ClientScope() {
+#if REX_PLATFORM_WIN32
     WSADATA data;
     REQUIRE(WSAStartup(MAKEWORD(2, 2), &data) == 0);
+#endif
     server_before = GetOnlineSettings().server.Get();
   }
   ~ClientScope() {
     OnlineClient::Get().OnSocketsShutdown();
     OnlineClient::Get().Shutdown();
     (void)GetOnlineSettings().server.Set(server_before);
+#if REX_PLATFORM_WIN32
     WSACleanup();
+#endif
   }
   std::string server_before;
 };
@@ -174,6 +312,32 @@ struct ClientScope {
 void PointAt(const FakeRelay& relay) {
   REQUIRE(GetOnlineSettings().server.Set(relay.Address()));
 }
+
+struct TitleCapture {
+  struct Message {
+    uint8_t type;
+    std::vector<uint8_t> body;
+  };
+  std::mutex mutex;
+  std::vector<Message> messages;
+};
+
+void CaptureTitle(void* context, uint8_t type, const uint8_t* body, size_t len) {
+  auto* capture = static_cast<TitleCapture*>(context);
+  std::vector<uint8_t> bytes;
+  if (len) {
+    bytes.assign(body, body + len);
+  }
+  std::lock_guard<std::mutex> lock(capture->mutex);
+  capture->messages.push_back({type, std::move(bytes)});
+}
+
+struct TitleHandlerScope {
+  explicit TitleHandlerScope(TitleCapture* capture) {
+    rex::xam::SetTitleMessageHandler(&CaptureTitle, capture);
+  }
+  ~TitleHandlerScope() { rex::xam::SetTitleMessageHandler(nullptr, nullptr); }
+};
 
 }  // namespace
 
@@ -268,4 +432,249 @@ REX_TEST_CASE("Online client: a silent server is asked again only a second after
   CHECK(silent.Count(mo::MsgType::kUnregister) == 0);
 }
 
-#endif  // REX_PLATFORM_WIN32
+REX_TEST_CASE("Online client: a ping is answered with a pong carrying the same token",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000004, true);
+  auto& client = OnlineClient::Get();
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  const uint64_t token = 0x1122334455667788ull;
+  REQUIRE(relay.SendPing(token));
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kPong) == 1; }));
+  auto pongs = relay.Messages(mo::MsgType::kPong);
+  REQUIRE(pongs.size() == 1);
+  mo::PingMsg pong{};
+  REQUIRE(pongs[0].bytes.size() == sizeof(pong));
+  std::memcpy(&pong, pongs[0].bytes.data(), sizeof(pong));
+  CHECK(pong.hdr.magic == mo::kMagic);
+  CHECK(pong.hdr.version == mo::kProtocolVersion);
+  CHECK(pong.hdr.type == static_cast<uint8_t>(mo::MsgType::kPong));
+  CHECK(pong.token == token);
+}
+
+REX_TEST_CASE("Online client: a heartbeat follows the register about five seconds later",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000005, true);
+  auto& client = OnlineClient::Get();
+  client.SetGamertag("Heartbeat");
+  client.SetXuid(0x0102030405060708ull);
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kRegister) == 1; }));
+  const uint64_t session = client.session_id();
+  CHECK(session != 0);
+  const auto start = std::chrono::steady_clock::now();
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kHeartbeat) == 1; }, 8000ms));
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(elapsed >= 3s);
+  CHECK(elapsed < 8s);
+
+  auto heartbeats = relay.Messages(mo::MsgType::kHeartbeat);
+  REQUIRE(heartbeats.size() == 1);
+  REQUIRE(heartbeats[0].bytes.size() == sizeof(mo::RegisterMsg));
+  mo::RegisterMsg message{};
+  std::memcpy(&message, heartbeats[0].bytes.data(), sizeof(message));
+  CHECK(message.hdr.magic == mo::kMagic);
+  CHECK(message.hdr.version == mo::kProtocolVersion);
+  CHECK(message.hdr.type == static_cast<uint8_t>(mo::MsgType::kHeartbeat));
+  CHECK(message.session.session_id == session);
+  CHECK(std::string(message.session.gamertag) == "Heartbeat");
+  CHECK(message.session.xuid == 0x0102030405060708ull);
+}
+
+REX_TEST_CASE("Online client: a session list answer fills QuerySessions", "[xam][online]") {
+  mo::SessionInfo first{};
+  first.session_id = 0x1111222233334444ull;
+  first.virtual_ip = 0x0A000101;
+  first.host_ip = htonl(0x0A000001);
+  first.host_port = 1000;
+  first.gamemode = 3;
+  first.map = 7;
+  first.max_players = 8;
+  first.cur_players = 2;
+  first.is_host = 1;
+  std::snprintf(first.name, sizeof(first.name), "Track Day");
+  std::snprintf(first.gamertag, sizeof(first.gamertag), "HostOne");
+  first.xuid = 0x2222333344445555ull;
+  first.prop_count = 1;
+  first.props[0].id = 0x1000000F;
+  first.props[0].value = 8;
+
+  mo::SessionInfo second{};
+  second.session_id = 0x5555666677778888ull;
+  second.virtual_ip = 0x0A000102;
+  second.host_ip = htonl(0x0A000002);
+  second.host_port = 1001;
+  second.gamemode = 5;
+  second.map = 9;
+  second.max_players = 4;
+  second.cur_players = 1;
+  second.is_host = 1;
+  std::snprintf(second.name, sizeof(second.name), "Cruise");
+  std::snprintf(second.gamertag, sizeof(second.gamertag), "HostTwo");
+  second.xuid = 0x6666777788889999ull;
+
+  ClientScope scope;
+  FakeRelay relay(0x0A000007, true, {first, second});
+  auto& client = OnlineClient::Get();
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  const std::vector<mo::SessionInfo> sessions = client.QuerySessions(2000);
+  CHECK(relay.Count(mo::MsgType::kQuery) >= 1);
+  REQUIRE(sessions.size() == 2);
+  CHECK(std::memcmp(&sessions[0], &first, sizeof(first)) == 0);
+  CHECK(std::memcmp(&sessions[1], &second, sizeof(second)) == 0);
+}
+
+REX_TEST_CASE("Online client: a relay send carries its destination, port and payload",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000008, true);
+  auto& client = OnlineClient::Get();
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  const uint8_t inner[] = {0x10, 0x20, 0x30, 0x40, 0x50};
+  client.SendRelay(0x0A000010, 1001, inner, sizeof(inner));
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kRelay) == 1; }));
+  auto messages = relay.Messages(mo::MsgType::kRelay);
+  REQUIRE(messages.size() == 1);
+  mo::RelayMsg message{};
+  REQUIRE(messages[0].bytes.size() == sizeof(message) + sizeof(inner));
+  std::memcpy(&message, messages[0].bytes.data(), sizeof(message));
+  CHECK(message.hdr.magic == mo::kMagic);
+  CHECK(message.hdr.version == mo::kProtocolVersion);
+  CHECK(message.hdr.type == static_cast<uint8_t>(mo::MsgType::kRelay));
+  CHECK(message.addr == 0x0A000010);
+  CHECK(message.src_port == 1001);
+  CHECK(message.inner_len == sizeof(inner));
+  CHECK(std::memcmp(messages[0].bytes.data() + sizeof(message), inner, sizeof(inner)) == 0);
+
+  // A broadcast destination and a payload longer than the protocol carries.
+  std::vector<uint8_t> large(mo::kMaxInner + 10, 0x7E);
+  client.SendRelay(0, 1000, large.data(), static_cast<uint16_t>(large.size()));
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kRelay) == 2; }));
+  messages = relay.Messages(mo::MsgType::kRelay);
+  REQUIRE(messages.size() == 2);
+  std::memcpy(&message, messages[1].bytes.data(), sizeof(message));
+  CHECK(message.addr == 0);
+  CHECK(message.src_port == 1000);
+  CHECK(message.inner_len == mo::kMaxInner);
+  CHECK(messages[1].bytes.size() == sizeof(message) + mo::kMaxInner);
+  CHECK(std::memcmp(messages[1].bytes.data() + sizeof(message), large.data(), mo::kMaxInner) == 0);
+}
+
+REX_TEST_CASE("Online client: SendTitleMessage sends types 50 to 59 with their body",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000009, true);
+  auto& client = OnlineClient::Get();
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  CHECK_FALSE(rex::xam::SendTitleMessage(49, "x", 1));
+  CHECK_FALSE(rex::xam::SendTitleMessage(60, "x", 1));
+  const std::vector<uint8_t> too_long(rex::xam::kTitleMessageMaxBody + 1, 0x41);
+  CHECK_FALSE(rex::xam::SendTitleMessage(50, too_long.data(), too_long.size()));
+  CHECK_FALSE(rex::xam::SendTitleMessage(50, nullptr, 1));
+
+  for (uint8_t type = rex::xam::kTitleMessageFirst; type <= rex::xam::kTitleMessageLast; ++type) {
+    const std::string body = "title-" + std::to_string(type);
+    REQUIRE(rex::xam::SendTitleMessage(type, body.data(), body.size()));
+    REQUIRE(WaitFor([&] { return relay.Count(type) == 1; }));
+    auto messages = relay.Messages(type);
+    REQUIRE(messages.size() == 1);
+    REQUIRE(messages[0].bytes.size() == sizeof(mo::MsgHeader) + body.size());
+    mo::MsgHeader header;
+    std::memcpy(&header, messages[0].bytes.data(), sizeof(header));
+    CHECK(header.magic == mo::kMagic);
+    CHECK(header.version == mo::kProtocolVersion);
+    CHECK(header.type == type);
+    CHECK(std::memcmp(messages[0].bytes.data() + sizeof(header), body.data(), body.size()) == 0);
+  }
+
+  const std::vector<uint8_t> max_body(rex::xam::kTitleMessageMaxBody, 0x5A);
+  REQUIRE(rex::xam::SendTitleMessage(50, max_body.data(), max_body.size()));
+  REQUIRE(WaitFor([&] { return relay.Count(static_cast<uint8_t>(50)) == 2; }));
+  auto messages = relay.Messages(static_cast<uint8_t>(50));
+  REQUIRE(messages.size() == 2);
+  CHECK(messages[1].bytes.size() == sizeof(mo::MsgHeader) + max_body.size());
+  CHECK(std::memcmp(messages[1].bytes.data() + sizeof(mo::MsgHeader), max_body.data(),
+                    max_body.size()) == 0);
+}
+
+REX_TEST_CASE("Online client: title messages 50 to 59 reach the title handler", "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A00000A, true);
+  TitleCapture capture;
+  TitleHandlerScope handler(&capture);
+  auto& client = OnlineClient::Get();
+
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  for (uint8_t type = rex::xam::kTitleMessageFirst; type <= rex::xam::kTitleMessageLast; ++type) {
+    const std::string body = "incoming-" + std::to_string(type);
+    REQUIRE(relay.SendTitle(type, body.data(), body.size()));
+  }
+  REQUIRE(WaitFor([&] {
+    std::lock_guard<std::mutex> lock(capture.mutex);
+    return capture.messages.size() == 10;
+  }));
+
+  std::lock_guard<std::mutex> lock(capture.mutex);
+  REQUIRE(capture.messages.size() == 10);
+  for (uint8_t type = rex::xam::kTitleMessageFirst; type <= rex::xam::kTitleMessageLast; ++type) {
+    const std::string expected = "incoming-" + std::to_string(type);
+    const std::vector<uint8_t> expected_bytes(expected.begin(), expected.end());
+    bool found = false;
+    bool matched = false;
+    for (const TitleCapture::Message& message : capture.messages) {
+      if (message.type == type) {
+        found = true;
+        matched = message.body == expected_bytes;
+        break;
+      }
+    }
+    CHECK(found);
+    CHECK(matched);
+  }
+}
+
+REX_TEST_CASE("Online client: shutdown returns promptly while the receive thread waits",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay silent(0x0A00000B, false);
+  auto& client = OnlineClient::Get();
+
+  PointAt(silent);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return silent.Count(mo::MsgType::kRegister) == 1; }));
+  const uint64_t first_session = client.session_id();
+  CHECK(first_session != 0);
+  std::this_thread::sleep_for(100ms);
+
+  const auto start = std::chrono::steady_clock::now();
+  client.Shutdown();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(elapsed < 1000ms);
+
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return silent.Count(mo::MsgType::kRegister) == 2; }));
+  CHECK(client.session_id() != 0);
+  CHECK(client.session_id() != first_session);
+}
