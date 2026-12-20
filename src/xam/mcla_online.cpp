@@ -576,8 +576,13 @@ void OnlineClient::RecvLoop() {
       break;
     }
     if (waited == rex::platform::WaitResult::kFailed) {
+#if REX_PLATFORM_WIN32
+      // WaitForMultipleObjectsEx failed; its code is in GetLastError, not Winsock.
+      REXXAM_ERROR("[mcla-online] control socket wait failed");
+#else
       REXXAM_ERROR("[mcla-online] control socket wait failed: {}",
                    rex::platform::GetSocketError());
+#endif
       break;
     }
     if (waited != rex::platform::WaitResult::kSuccess) {
