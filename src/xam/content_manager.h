@@ -160,6 +160,7 @@ class ContentManager final : public rex::xam::IContentManager {
   struct KeptBackup {
     std::filesystem::path package_path;
     std::filesystem::path backup_path;
+    bool package_left = false;
   };
 
   std::unique_ptr<ContentPackage> ResolvePackage(const std::string_view root_name, u64 xuid,
