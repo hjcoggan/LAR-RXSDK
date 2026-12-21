@@ -42,6 +42,7 @@
 
 #include "xam/mcla_online.h"
 #include "xam/mcla_online_protocol.h"
+#include "xam/socket_object.h"
 
 using rex::xam::GetOnlineSettings;
 using rex::xam::OnlineClient;
@@ -315,6 +316,7 @@ struct ClientScope {
   ~ClientScope() {
     OnlineClient::Get().OnSocketsShutdown();
     OnlineClient::Get().Shutdown();
+    OnlineClient::Get().SetSessionProps({});
     (void)GetOnlineSettings().server.Set(server_before);
 #if REX_PLATFORM_WIN32
     WSACleanup();
@@ -740,4 +742,205 @@ REX_TEST_CASE("Online client: shutdown returns promptly while the receive thread
     const auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(elapsed < 300ms);
   }
+}
+
+namespace {
+
+mo::SessionInfo LastSession(FakeRelay& relay, mo::MsgType type, size_t minimum) {
+  REQUIRE(WaitFor([&] { return relay.Count(type) >= minimum; },
+                  type == mo::MsgType::kHeartbeat ? 8000ms : 2000ms));
+  auto messages = relay.Messages(type);
+  mo::RegisterMsg msg{};
+  REQUIRE(messages.back().bytes.size() == sizeof(msg));
+  std::memcpy(&msg, messages.back().bytes.data(), sizeof(msg));
+  return msg.session;
+}
+
+std::vector<mo::SessionProp> TitleProps() {
+  std::vector<mo::SessionProp> props;
+  for (uint32_t i = 1; i <= 40; ++i) {
+    props.push_back({i, i + 100});
+  }
+  return props;
+}
+
+void CheckTitleProps(const mo::SessionInfo& session, uint16_t count) {
+  CHECK(session.prop_count == count);
+  for (uint32_t i = 0; i < 38; ++i) {
+    CHECK(session.props[i].id == i + 1);
+    CHECK(session.props[i].value == i + 101);
+  }
+  for (uint32_t i = count; i < 40; ++i) {
+    CHECK(session.props[i].id == 0);
+  }
+}
+
+void Deliver(FakeRelay& relay) {
+  mo::RelayMsg msg{};
+  msg.hdr.magic = mo::kMagic;
+  msg.hdr.version = mo::kProtocolVersion;
+  msg.hdr.type = static_cast<uint8_t>(mo::MsgType::kRelayDeliver);
+  msg.addr = 0x0A000002;
+  msg.src_port = 1001;
+  msg.inner_len = 1;
+  uint8_t bytes[sizeof(msg) + 1]{};
+  std::memcpy(bytes, &msg, sizeof(msg));
+  REQUIRE(relay.SendRaw(bytes, sizeof(bytes)));
+}
+
+void CheckReservedIds(bool incremental) {
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  auto props = TitleProps();
+  props.insert(props.begin() + 1, {{0x1C41524Du, 1}, {0x1C415256u, 999}});
+  if (incremental) {
+    client.SetSessionProps({});
+    for (auto prop : props) {
+      client.UpdateSessionProp(prop.id, prop.value);
+    }
+  } else {
+    client.SetSessionProps(props);
+  }
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  CheckTitleProps(LastSession(relay, mo::MsgType::kRegister, 2), 38);
+  CheckTitleProps(LastSession(relay, mo::MsgType::kHeartbeat, 1), 38);
+}
+
+}  // namespace
+
+REX_TEST_CASE("Online client: bulk title properties skip reserved ids", "[xam][online][rooms]") {
+  CheckReservedIds(false);
+}
+
+REX_TEST_CASE("Online client: incremental title properties skip reserved ids",
+              "[xam][online][rooms]") {
+  CheckReservedIds(true);
+}
+
+REX_TEST_CASE("Online client: legacy host advertises and delivers", "[xam][online][rooms]") {
+  rex::xam::SocketObject sock(rex::xam::kXAFInet, rex::xam::kXSockDgram, rex::xam::kXIPProtoUDP);
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  auto props = TitleProps();
+  props.resize(38);
+  client.SetSessionProps(props);
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  auto session = LastSession(relay, mo::MsgType::kRegister, 2);
+  CHECK(session.is_host == 1);
+  CheckTitleProps(session, 38);
+  client.OnBind(&sock, 1001, true);
+  Deliver(relay);
+  REQUIRE(WaitFor([&] { return sock.HasQueuedPackets(); }));
+  session = LastSession(relay, mo::MsgType::kHeartbeat, 1);
+  CHECK(session.is_host == 1);
+  CheckTitleProps(session, 38);
+}
+
+REX_TEST_CASE("Online client: protected host follows the relay lease", "[xam][online][rooms]") {
+  using Intent = rex::xam::RoomIntent;
+  rex::xam::SocketObject sock(rex::xam::kXAFInet, rex::xam::kXSockDgram, rex::xam::kXIPProtoUDP);
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  rex::xam::SetOnlineVersion(17);
+  rex::xam::SetRoomIntent(Intent::kProtectedPending);
+  client.SetSessionProps(TitleProps());
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  auto check = [](const mo::SessionInfo& session, uint32_t marker, int host) {
+    CheckTitleProps(session, 40);
+    CHECK(session.props[38].id == 0x1C415256u);
+    CHECK(session.props[38].value == 17);
+    CHECK(session.props[39].id == 0x1C41524Du);
+    CHECK(session.props[39].value == marker);
+    CHECK(session.is_host == host);
+  };
+  check(LastSession(relay, mo::MsgType::kRegister, 2), 3, 0);
+  REQUIRE(rex::xam::GetRoomGateStatus().closed);
+  client.OnBind(&sock, 1001, true);
+  check(LastSession(relay, mo::MsgType::kRegister, 3), 3, 0);
+  Deliver(relay);
+  REQUIRE(WaitFor([&] { return rex::xam::GetRoomGateStatus().dropped == 1; }));
+  CHECK_FALSE(sock.HasQueuedPackets());
+  check(LastSession(relay, mo::MsgType::kHeartbeat, 1), 3, 0);
+
+  rex::xam::SetRoomIntent(Intent::kProtectedActive);
+  check(LastSession(relay, mo::MsgType::kRegister, 4), 5, 1);
+  CHECK_FALSE(rex::xam::GetRoomGateStatus().closed);
+  CHECK(rex::xam::GetRoomGateStatus().dropped == 0);
+  Deliver(relay);
+  REQUIRE(WaitFor([&] { return sock.HasQueuedPackets(); }));
+  check(LastSession(relay, mo::MsgType::kHeartbeat, 2), 5, 1);
+
+  rex::xam::SetRoomIntent(Intent::kProtectedPending);
+  check(LastSession(relay, mo::MsgType::kRegister, 5), 3, 0);
+  Deliver(relay);
+  REQUIRE(WaitFor([&] { return rex::xam::GetRoomGateStatus().dropped == 1; }));
+  check(LastSession(relay, mo::MsgType::kHeartbeat, 3), 3, 0);
+}
+
+REX_TEST_CASE("Online client: short property lists and explicit clears", "[xam][online][rooms]") {
+  using Intent = rex::xam::RoomIntent;
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  rex::xam::SetOnlineVersion(0);
+  rex::xam::SetRoomIntent(Intent::kOpen);
+  client.SetSessionProps({{7, 8}});
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  auto session = LastSession(relay, mo::MsgType::kRegister, 2);
+  CHECK(session.is_host == 1);
+  CHECK(session.prop_count == 3);
+  CHECK(session.props[0].id == 7);
+  CHECK(session.props[1].id == 0x1C415256u);
+  CHECK(session.props[1].value == 0);
+  CHECK(session.props[2].id == 0x1C41524Du);
+  CHECK(session.props[2].value == 1);
+  rex::xam::SetOnlineVersion(std::nullopt);
+  rex::xam::SetRoomIntent(Intent::kProtectedPending);
+  session = LastSession(relay, mo::MsgType::kRegister, 3);
+  CHECK(session.prop_count == 2);
+  CHECK(session.props[1].id == 0x1C41524Du);
+  CHECK(session.props[2].id == 0);
+  CHECK(session.is_host == 0);
+  rex::xam::SetRoomIntent(Intent::kClear);
+  session = LastSession(relay, mo::MsgType::kRegister, 4);
+  CHECK(session.prop_count == 1);
+  CHECK(session.props[1].id == 0);
+  CHECK(session.is_host == 1);
+}
+
+REX_TEST_CASE("Online client: room state survives reconnect until shutdown",
+              "[xam][online][rooms]") {
+  ClientScope scope;
+  FakeRelay a(0x0A000001, true);
+  FakeRelay b(0x0A000002, true);
+  auto& client = OnlineClient::Get();
+  PointAt(a);
+  client.SetSessionProps({});
+  rex::xam::SetOnlineVersion(7);
+  rex::xam::SetRoomIntent(rex::xam::RoomIntent::kProtectedPending);
+  client.EnsureStarted();
+  auto session = LastSession(a, mo::MsgType::kRegister, 1);
+  CHECK(session.prop_count == 2);
+  CHECK(session.props[0].value == 7);
+  CHECK(session.props[1].value == 3);
+  PointAt(b);
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  session = LastSession(b, mo::MsgType::kRegister, 2);
+  CHECK(session.is_host == 0);
+  CHECK(session.prop_count == 2);
+  CHECK(session.props[0].value == 7);
+  CHECK(session.props[1].value == 3);
+  client.Shutdown();
+  CHECK_FALSE(rex::xam::GetRoomGateStatus().closed);
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  session = LastSession(b, mo::MsgType::kRegister, 4);
+  CHECK(session.prop_count == 0);
+  CHECK(session.is_host == 1);
 }

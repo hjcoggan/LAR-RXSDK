@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -70,6 +71,26 @@ OnlineSettings& GetOnlineSettings();
 
 // Removes the settings from the registry again (module disconnect).
 void UnregisterOnlineSettings(ISettingsRegistry& registry);
+
+// Match EncodeRoomMarker in rooms_protocol.h: capability in bit 0,
+// intent in bits 1 and 2. kClear omits the property.
+enum class RoomIntent : uint32_t {
+  kClear = 0,
+  kOpen = 1,
+  kProtectedPending = 3,
+  kProtectedActive = 5,
+};
+
+struct RoomGateStatus {
+  bool closed;
+  uint64_t dropped;
+};
+
+// Both settings survive reconnects. Shutdown clears them. Pass nullopt
+// to omit the version. Each intent call resets the delivery counter.
+REX_XAM_API void SetOnlineVersion(std::optional<uint32_t> version);
+REX_XAM_API void SetRoomIntent(RoomIntent intent);
+REX_XAM_API RoomGateStatus GetRoomGateStatus();
 
 class OnlineClient {
  public:
@@ -161,6 +182,11 @@ class OnlineClient {
   OnlineClient() = default;
   ~OnlineClient();
 
+  friend void SetOnlineVersion(std::optional<uint32_t> version);
+  friend void SetRoomIntent(RoomIntent intent);
+  friend RoomGateStatus GetRoomGateStatus();
+
+  bool RoomGateClosed() const { return room_intent_ == RoomIntent::kProtectedPending; }
   void RecvLoop();
   void HeartbeatLoop();
   void ShutdownLocked();
@@ -185,6 +211,9 @@ class OnlineClient {
   uint32_t virtual_ip_ = 0;
   uint16_t game_port_ = 0;
 
+  std::optional<uint32_t> online_version_;
+  RoomIntent room_intent_ = RoomIntent::kClear;
+  uint64_t dropped_deliveries_ = 0;
   bool hosting_ = false;
   bool advertise_as_host_ = true;
   uint32_t host_gamemode_ = 0;
@@ -195,7 +224,7 @@ class OnlineClient {
   char gamertag_[16] = {};
   uint64_t xuid_ = 0;
   uint16_t prop_count_ = 0;
-  mclaonline::SessionProp props_[mclaonline::kMaxSessionProps] = {};
+  mclaonline::SessionProp props_[mclaonline::kGameMaxSessionProps] = {};
 
   // All match sockets, keyed by bound port (1001 = discovery UDP, 1000 = game
   // VDP). Relayed packets are queued onto the socket matching the dest port.

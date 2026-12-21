@@ -313,6 +313,10 @@ void OnlineClient::EnsureStarted() {
 void OnlineClient::Shutdown() {
   std::lock_guard<std::mutex> start_lock(start_mutex_);
   ShutdownLocked();
+  std::lock_guard<std::mutex> lock(mutex_);
+  online_version_.reset();
+  room_intent_ = RoomIntent::kClear;
+  dropped_deliveries_ = 0;
 }
 
 void OnlineClient::ShutdownLocked() {
@@ -384,28 +388,62 @@ void OnlineClient::FillSession(SessionInfo& s, bool is_host) const {
     }
   }
   s.cur_players = host_cur_;
-  s.is_host = is_host ? 1 : 0;
+  s.is_host = is_host && !RoomGateClosed() ? 1 : 0;
   std::snprintf(s.name, sizeof(s.name), "%s", host_name_[0] ? host_name_ : "MCLA");
   std::snprintf(s.gamertag, sizeof(s.gamertag), "%s", gamertag_[0] ? gamertag_ : "Player");
   s.xuid = xuid_;
   s.prop_count = prop_count_;
-  std::memcpy(s.props, props_, sizeof(s.props));
+  std::memcpy(s.props, props_, prop_count_ * sizeof(SessionProp));
+  if (online_version_) {
+    s.props[s.prop_count++] = {kOnlineVersionPropId, *online_version_};
+  }
+  if (room_intent_ != RoomIntent::kClear) {
+    s.props[s.prop_count++] = {kRoomMarkerPropId, static_cast<uint32_t>(room_intent_)};
+  }
+}
+
+void SetOnlineVersion(std::optional<uint32_t> version) {
+  auto& client = OnlineClient::Get();
+  std::lock_guard<std::mutex> lock(client.mutex_);
+  client.online_version_ = version;
+}
+
+void SetRoomIntent(RoomIntent intent) {
+  auto& client = OnlineClient::Get();
+  std::lock_guard<std::mutex> lock(client.mutex_);
+  const bool changed = client.room_intent_ != intent;
+  client.room_intent_ = intent;
+  client.dropped_deliveries_ = 0;
+  // Keep the host request so a lease renewal can restore it immediately.
+  if (changed && client.started_ && client.hosting_) {
+    client.SendRegister(client.hosting_);
+  }
+}
+
+RoomGateStatus GetRoomGateStatus() {
+  auto& client = OnlineClient::Get();
+  std::lock_guard<std::mutex> lock(client.mutex_);
+  return {client.RoomGateClosed(), client.dropped_deliveries_};
 }
 
 void OnlineClient::SetSessionProps(const std::vector<SessionProp>& props) {
   std::lock_guard<std::mutex> lock(mutex_);
-  uint16_t n = static_cast<uint16_t>(std::min<size_t>(props.size(), kMaxSessionProps));
-  for (uint16_t i = 0; i < n; ++i) {
-    props_[i] = props[i];
+  prop_count_ = 0;
+  for (const auto& prop : props) {
+    if (prop_count_ == kGameMaxSessionProps) {
+      break;
+    }
+    if (!IsReservedSessionPropId(prop.id)) {
+      props_[prop_count_++] = prop;
+    }
   }
-  for (uint16_t i = n; i < kMaxSessionProps; ++i) {
-    props_[i] = SessionProp{};
-  }
-  prop_count_ = n;
 }
 
 void OnlineClient::UpdateSessionProp(uint32_t id, uint32_t value) {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (IsReservedSessionPropId(id)) {
+    return;
+  }
   // Update in place if we already carry this id.
   for (uint16_t i = 0; i < prop_count_; ++i) {
     if (props_[i].id == id) {
@@ -414,7 +452,7 @@ void OnlineClient::UpdateSessionProp(uint32_t id, uint32_t value) {
     }
   }
   // Otherwise append (bounded).
-  if (prop_count_ < kMaxSessionProps) {
+  if (prop_count_ < kGameMaxSessionProps) {
     props_[prop_count_].id = id;
     props_[prop_count_].value = value;
     ++prop_count_;
@@ -682,6 +720,10 @@ void OnlineClient::RecvLoop() {
               const uint32_t src_vip = message.addr;
               const uint16_t src_port = message.src_port;
               std::lock_guard<std::mutex> lock(mutex_);
+              if (RoomGateClosed()) {
+                ++dropped_deliveries_;
+                break;
+              }
               SocketObject* sock = nullptr;
               auto it = sockets_by_port_.find(src_port);
               if (it != sockets_by_port_.end()) {

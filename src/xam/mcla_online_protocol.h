@@ -55,6 +55,13 @@ struct SessionProp {
 // Max session properties carried per session. The guest store holds 32 records;
 // 40 leaves headroom without bloating the datagram (40*8 = 320 bytes).
 constexpr uint16_t kMaxSessionProps = 40;
+constexpr uint16_t kGameMaxSessionProps = kMaxSessionProps - 2;
+constexpr uint32_t kOnlineVersionPropId = 0x1C415256u;
+constexpr uint32_t kRoomMarkerPropId = 0x1C41524Du;
+
+constexpr bool IsReservedSessionPropId(uint32_t id) {
+  return id == kOnlineVersionPropId || id == kRoomMarkerPropId;
+}
 
 struct SessionInfo {
   uint64_t session_id;
