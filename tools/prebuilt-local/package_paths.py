@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT_SOURCES = (
     "desktop_workspace", "laptop_workspace", "windows_profiles", "wsl_homes",
     "wsl_mounts", "sdk_build_trees", "kit_staging", "historical_build_trees",
+    "macos_workspace",
 )
 
 
@@ -22,7 +23,8 @@ def relocate(root):
         content, count = re.subn(r"(?m)^prefix=.*$", lambda _, prefix=relative: "prefix=${pcfiledir}/" + prefix, content)
         if count != 1:
             raise ValueError(f"{path} must have exactly one prefix")
-        path.write_text(content, encoding="utf-8", newline="\n")
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
 
 
 def patterns(sources):

@@ -29,6 +29,8 @@ repeats from the launcher (`tools.json`, `tools-linux.json`, `SdkStep`, `LinuxBu
 |---|---|---|
 | `build-windows.ps1 -Commit <sha> -Out <dir>` with either `-Tools <dir>` or `-DownloadTools` | the workflow's `windows` job: llvm-mingw build, `.zip`, `.sha256` | Windows PowerShell 5.1 |
 | `build-linux.sh <sha> <outdir>` | the workflow's `linux` job: the launcher's kit, `.tar.br`, `.sha256` | Linux or WSL |
+| `build-macos.sh <sha> <outdir>` | the macOS Apple silicon SDK: Apple clang, `.tar.gz`, `.sha256`, `fragment-macos.json` | macOS 26+, Apple silicon, Command Line Tools or Xcode |
+| `build-macos-dxc.sh <sdk-sha> <outdir>` | the pinned DirectXShaderCompiler v1.9.2609 library for macOS arm64: `.tar.gz`, `.sha256`, `fragment-macos-dxc.json` | the same Mac |
 | `manifest.py <sha> <outdir>` | the workflow's `manifest` job: `sdk-prebuilt-<12>.json` | Python 3, either side |
 | `upload.ps1 -Commit <sha> -Out <dir> [-DryRun]` | makes the release if needed, uploads the files, the json last | Windows, needs `gh` signed in |
 
@@ -63,17 +65,45 @@ GitHub, and the release's tag is made on it. Use one short `<out folder>` for ev
    this), else downloaded from the pinned URLs. Settings are environment variables, listed at the top of the script
    (`JOBS`, `KIT`, `WORK_BASE`, `CLEAN=1`). Vulkan headers and VMA are supplied by the pinned submodules.
 
-3. **The json**, from either side:
+3. **macOS SDK and shader compiler**, on an Apple silicon Mac with macOS 26 or later and the Command Line Tools or
+   Xcode selected (`xcode-select -p`), with CMake and Ninja on `PATH`:
+
+   ```bash
+   export WORK_BASE="$HOME/prebuilt-sdk-work" JOBS=4
+   export PRIVATE_ROOTS_FILE="$HOME/private-roots.json"
+   bash '<SDK checkout>/tools/prebuilt-local/build-macos.sh' '<40 digits>' '<out folder>'
+   bash '<SDK checkout>/tools/prebuilt-local/build-macos-dxc.sh' '<40 digits>' '<out folder>'
+   ```
+
+   `build-macos.sh` repeats the launcher's Mac configure (preset `mac-arm64`, no Vulkan, Tracy off, tests off, Release,
+   `CMAKE_OSX_DEPLOYMENT_TARGET=26.0`, `CMAKE_OSX_ARCHITECTURES=arm64`, no package registry write). It keeps host
+   libraries out (`SDL_HIDAPI_LIBUSB=OFF`, `/opt/homebrew` and `/usr/local` ignored, no `PKG_CONFIG_PATH`), remaps the
+   source and build paths, uses a temporary `HOME` and `TMPDIR` under the work folder, writes
+   `lar-sdk-bundle.json` with `sdkCommit`, `toolchain: macos-arm64`, `options`, `architecture: arm64`,
+   `macosDeploymentTarget: 26.0` and the Apple clang version lines, and checks the launcher's Mac required files,
+   the `-dev.g<commit prefix>` stamp in `include/rex/version.h`, links, `otool -L` (only `/usr/lib`, `/System/Library`,
+   `/Library/Apple` or `@rpath`/`@loader_path` inside the package), arm64, `minos 26.0`, `rexglue --version`, and
+   private paths with `package_paths.py` (`macos_workspace` is its Mac root category; without
+   `PRIVATE_ROOTS_FILE` it checks the build's own folders).
+
+   `build-macos-dxc.sh` clones `microsoft/DirectXShaderCompiler` at `v1.9.2609`
+   (`01b62ad47db7dee3dd33f90e7339cf9e860b3f93`) and builds only `libdxcompiler.dylib` (`dxcompiler` target) with
+   the launcher's `MacDxcBuild` options plus `arm64`, deployment target 26.0 and the same path remapping. The
+   archive holds `lib/libdxcompiler.dylib`, the DXC licence files and `dxc-macos.json` (`dxcVersion`, `dxcCommit`,
+   `architecture`, `macosDeploymentTarget`). It is an asset of the same `sdk-<12>` release as the Mac SDK.
+
+4. **The json**, from either side:
 
    ```
    python -I "<SDK checkout>/tools/prebuilt-local/manifest.py" "<40 digits>" "<out folder>"
    ```
 
-   It measures the archives, cross-checks the `.sha256` files, the `fragment-*.json` the builds wrote and the commit inside
-   the zip's `lar-sdk-bundle.json`, and writes `sdk-prebuilt-<12>.json` with an entry for each platform that is there
-   (one platform alone is fine; the launcher builds the other on the player's PC).
+   It measures the archives, cross-checks the `.sha256` files, the `fragment-*.json` the builds wrote, the zip's
+   `lar-sdk-bundle.json`, the Mac tar.gz's `lar-sdk-bundle.json` and `dxc-macos.json`, and writes
+   `sdk-prebuilt-<12>.json` with an entry for each platform that is there (`sdkPrebuilt`, `sdkPrebuiltLinux`,
+   `sdkPrebuiltMac` and `sdkPrebuiltMacDxc`; one platform alone is fine; the launcher builds the rest on the player's PC).
 
-4. **Upload**, the main session only (it writes to GitHub). First `-DryRun`, then for real:
+5. **Upload**, the main session only (it writes to GitHub). First `-DryRun`, then for real:
 
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\upload.ps1 -Commit '<40 digits>' -Out '<out folder>' -DryRun
@@ -84,9 +114,25 @@ GitHub, and the release's tag is made on it. Use one short `<out folder>` for ev
    missing, deletes an old `sdk-prebuilt-<12>.json` if the release exists, uploads the archives and `.sha256` files with
    `--clobber`, then the json last, then reads the release back and compares names and sizes.
 
-5. Afterwards delete `<out>\work` (several GB) and, in WSL, `~/prebuilt-sdk-work/<commit>`.
+6. Afterwards delete `<out>\work` (several GB), in WSL `~/prebuilt-sdk-work/<commit>` and on the Mac
+   `$WORK_BASE/<commit>` and `$WORK_BASE/dxc-1.9.2609`.
 
 ## Time and space (estimates, none of this has been run end to end)
+
+| | Apple silicon Mac |
+|---|---|
+| Clone and submodules | about 1 min |
+| Configure | about 15 s |
+| SDK build, install and pack | about 2 min (a 7.4 MB `.tar.gz`) |
+| Shader compiler (DirectXShaderCompiler v1.9.2609) | about 4 to 5 min |
+| Disk | about 3 GB in `work`, about 25 MB of results |
+
+The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0, the system libc++ (no C++ runtime is
+shipped by the SDK), the exported headers and targets (including `-fexperimental-library` on `rexbase`), and no
+dependency outside the system libraries and the SDK itself (`otool -L` on every binary). The launcher records and
+checks the architecture, deployment target, commit and build options; it records but does not compare the Apple clang
+version, because the package's ABI is the system libc++ (the SDK's own Apple clang floor of 17 applies when the game
+builds).
 
 | | Windows | Linux (WSL) |
 |---|---|---|
@@ -122,11 +168,10 @@ The WSL VM gets half of the PC's RAM by default; if the Linux build runs out of 
   `SDL_build_config.h` lacks `SDL_VIDEO_DRIVER_WAYLAND`, or whose `libSDL3.so*` (a shared library since v0.11) does not name
   `wl_display_connect`.
 - **The Linux json** is written with `python3` (the WSL distro has no `jq`), the same keys in the same order.
-- **Version number**: the SDK's version comes from `git describe` over the tags; the public repository has no tags, so the
-  workflow's `fetch-tags` finds none and the launcher's own clone finds none either. These scripts clone the public
-  repository too, so the number is the same (v0.11: `cmake/rex_version.cmake` gives `0.11.0.0-dev.unknown` with a warning, and
-  the modules log it as their build identity). A build from a local clone that contains upstream tags would show
-  `0.11.0.<n>-dev.g...` because that clone also has the upstream tags: that is why the scripts do not use it.
+- **Version number**: the SDK's version comes from `git describe` over the tags; these scripts clone the public
+  repository, so the number is the same as the launcher's own clone. `build-macos.sh` refuses a stamp that says
+  `-dev.unknown` or does not carry `-dev.g` with a prefix of the commit. (The public repository now carries tags:
+  builds show e.g. `0.15.0.448-dev.g6448589b`.)
 
 ## CHECK (not verified; no build was run)
 
@@ -154,3 +199,7 @@ The WSL VM gets half of the PC's RAM by default; if the Linux build runs out of 
   submodules; the rest fall back to the network by themselves.
 - The pieces that were tested without a build: the pin comparison with the workflow (it refuses a changed pin), the
   FFmpeg and libmspack edits on copies of the real files, the zip writer, the kit pieces' hashes and unpacking.
+- macOS: `build-macos.sh` and `build-macos-dxc.sh` were run on an M4 Mac mini (macOS 27.2.1, Apple clang
+  21.0.0, Command Line Tools) and their packages were used by a launcher setup on the same Mac; `test_manifest.py`
+  pins the Windows and Linux json output byte for byte and covers the Mac entries and refusals; `test_package_paths.py`
+  covers the `macos_workspace` root category.

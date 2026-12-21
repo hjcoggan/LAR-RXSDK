@@ -108,7 +108,7 @@ Write-Host "Commit $sha -> release $tag of $Repo"
 if (-not (Test-Path -LiteralPath $manifestPath)) { throw "$manifestPath is missing: run manifest.py $sha $OutRoot first." }
 $manifest = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
 $entries = @()
-foreach ($key in 'sdkPrebuilt', 'sdkPrebuiltLinux') {
+foreach ($key in 'sdkPrebuilt', 'sdkPrebuiltLinux', 'sdkPrebuiltMac', 'sdkPrebuiltMacDxc') {
     $entry = $manifest.$key
     if ($null -ne $entry) { $entries += [pscustomobject]@{ Key = $key; Entry = $entry } }
 }
@@ -130,11 +130,22 @@ foreach ($item in $entries) {
     if ($actualSha -ne [string]$entry.sha256) { $problems += "SHA-256 is $actualSha, the json says $($entry.sha256)" }
     if ($actualSize -ne [int64]$entry.size) { $problems += "size is $actualSize, the json says $($entry.size)" }
     if (-not $shaFileText.StartsWith($actualSha)) { $problems += "the .sha256 file does not start with $actualSha" }
-    if ([string]$entry.sdkCommit -ne $sha) { $problems += "the json says commit $($entry.sdkCommit)" }
     if ([string]$entry.url -ne $expectedUrl) { $problems += "the url is $($entry.url), expected $expectedUrl" }
-    if (-not $entry.asset.StartsWith("lar-rxsdk-prebuilt-$short-") -or -not $entry.asset.Contains($entry.toolchain)) { $problems += 'the asset name does not carry the commit and the toolchain' }
+    if ($item.Key -eq 'sdkPrebuiltMacDxc') {
+        if ([string]$entry.dxcCommit -notmatch '^[0-9a-f]{40}$') { $problems += "the json says DXC commit $($entry.dxcCommit)" }
+        if ([string]$entry.architecture -ne 'arm64') { $problems += "the json says architecture $($entry.architecture)" }
+        if ([string]$entry.macosDeploymentTarget -ne '26.0') { $problems += "the json says macOS target $($entry.macosDeploymentTarget)" }
+        if ($entry.asset -notmatch "^lar-rxsdk-mac-dxc-$short-v[0-9.]+\.tar\.gz$") { $problems += 'the asset name does not carry the commit and DXC version' }
+    } else {
+        if ([string]$entry.sdkCommit -ne $sha) { $problems += "the json says commit $($entry.sdkCommit)" }
+        if (-not $entry.asset.StartsWith("lar-rxsdk-prebuilt-$short-") -or -not $entry.asset.Contains($entry.toolchain)) { $problems += 'the asset name does not carry the commit and the toolchain' }
+        if ($item.Key -eq 'sdkPrebuiltMac') {
+            if ([string]$entry.toolchain -ne 'macos-arm64' -or [string]$entry.architecture -ne 'arm64' -or [string]$entry.macosDeploymentTarget -ne '26.0') { $problems += 'the Mac entry is not arm64 / macOS 26.0 with the macos-arm64 toolchain' }
+        }
+    }
     if ($problems.Count -gt 0) { throw ("$($entry.asset) does not agree with $manifestName`:`n  " + ($problems -join "`n  ")) }
-    Write-Host ('{0}: {1}  {2:N1} MB  sha256 {3}  toolchain {4}' -f $item.Key, $entry.asset, ($actualSize / 1MB), $actualSha, $entry.toolchain)
+    $label = if ($item.Key -eq 'sdkPrebuiltMacDxc') { "dxc $($entry.dxcCommit)" } else { "toolchain $($entry.toolchain)" }
+    Write-Host ('{0}: {1}  {2:N1} MB  sha256 {3}  {4}' -f $item.Key, $entry.asset, ($actualSize / 1MB), $actualSha, $label)
     $assetFiles += [pscustomobject]@{ Name = $entry.asset; Path = $archive; Size = $actualSize }
     $assetFiles += [pscustomobject]@{ Name = $entry.asset + '.sha256'; Path = $shaFile; Size = (Get-Item -LiteralPath $shaFile).Length }
 }
@@ -157,7 +168,7 @@ if ($view.ExitCode -eq 0) {
             '',
             "The LARecomp launcher downloads this SDK instead of building it on the player's PC. It is not meant to be downloaded by hand.",
             '',
-            "Windows: built with llvm-mingw (a .zip). Linux: built with the launcher's Linux build kit (a .tar.br). Each file has a .sha256 beside it.",
+            "Windows: built with llvm-mingw (a .zip). Linux: built with the launcher's Linux build kit (a .tar.br). macOS: built with Apple clang for macOS 26.0 on Apple silicon (a .tar.gz), with the pinned DirectXShaderCompiler library (a .tar.gz) in the same release. Each file has a .sha256 beside it.",
             '',
             "$manifestName lists the files with their SHA-256 and size. It is added when the builds are done: a release without it is not finished yet.") -join "`n")
     $notesFile = Join-Path ([IO.Path]::GetTempPath()) ("lar-release-notes-$short.txt")
