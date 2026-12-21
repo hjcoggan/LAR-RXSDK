@@ -191,7 +191,7 @@ while ($true) {
                 Write-Host "The live json from before this upload is kept at $liveBackupPath"
             }
             foreach ($prop in $live.PSObject.Properties) {
-                if ($null -ne $prop.Value -and $null -eq $manifest.($prop.Name)) {
+                if ($null -eq $manifest.($prop.Name)) {
                     throw "The live $manifestName lists $($prop.Name), which this $manifestName would drop. Merge the live entries first (manifest.py $sha $OutRoot --merge-existing <downloaded $manifestName>); nothing was uploaded."
                 }
             }

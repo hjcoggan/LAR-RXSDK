@@ -235,6 +235,21 @@ class UploadTest(unittest.TestCase):
         uploads = [line for line in self.log_lines() if line[:2] in (["release", "upload"], ["release", "delete-asset"])]
         self.assertEqual([], uploads, "nothing may be uploaded after the re-entered live-json guard refuses")
 
+    def test_an_unknown_live_key_is_not_dropped(self):
+        live_entries = {"sdkPrebuilt": self.win_entry(b"w"), "sdkPrebuiltLinux": self.linux_entry(b"l")}
+        live_bytes = (json.dumps({**live_entries, "notes": {"kept": True}}, indent=2) + "\n").encode("utf-8")
+        self.seed_release(live_entries, live_bytes)
+        live = json.loads(live_bytes)
+        sdk, dxc = self.mac_entries()
+        self.write_manifest({"sdkPrebuilt": live["sdkPrebuilt"], "sdkPrebuiltLinux": live["sdkPrebuiltLinux"],
+                             "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        done = self.run_upload()
+        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertIn("notes", done.stdout + done.stderr)
+        self.assertIn("would drop", done.stdout + done.stderr)
+        uploads = [line for line in self.log_lines() if line[:2] in (["release", "upload"], ["release", "delete-asset"])]
+        self.assertEqual([], uploads, "an unknown live key stops the upload before anything is written")
+
 
 STUB = r'''#!/usr/bin/env python3
 import json, os, shutil, sys
