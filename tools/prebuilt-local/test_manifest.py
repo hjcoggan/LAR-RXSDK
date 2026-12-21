@@ -255,7 +255,8 @@ class ManifestTest(unittest.TestCase):
                     self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", args)
                     for name in ("C", "CXX", "OBJC", "OBJCXX"):
                         flag = next((a for a in args if a.startswith(f"-DCMAKE_{name}_FLAGS=")), None)
-                        self.assertIsNotNone(flag, f"{script}: no -DCMAKE_{name}_FLAGS")
+                        if flag is None:
+                            self.fail(f"{script}: no -DCMAKE_{name}_FLAGS")
                         self.assertIn("-Werror=unguarded-availability-new", flag)
                         self.assertIn("-ffile-prefix-map=", flag)
                     if script == "build-macos.sh":

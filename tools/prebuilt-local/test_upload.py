@@ -111,7 +111,10 @@ class UploadTest(unittest.TestCase):
         return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def run_upload(self, *extra, dry=False):
-        args = [self.powershell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(UPLOAD),
+        ps = self.powershell
+        if ps is None:
+            self.skipTest("PowerShell is not available on this host")
+        args = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(UPLOAD),
                 "-Commit", COMMIT, "-Out", str(self.out), "-Repo", REPO]
         if dry:
             args.append("-DryRun")
