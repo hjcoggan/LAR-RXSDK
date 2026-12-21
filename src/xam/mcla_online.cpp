@@ -40,6 +40,11 @@ using namespace mclaonline;
 
 namespace {
 
+bool RoomGateClosed(RoomIntent intent) {
+  return intent != RoomIntent::kClear && intent != RoomIntent::kOpen &&
+         intent != RoomIntent::kProtectedActive;
+}
+
 // The title's handler. Its own lock, held across the call, so a removal waits
 // for a call in progress.
 std::mutex g_title_mutex;
@@ -388,7 +393,7 @@ void OnlineClient::FillSession(SessionInfo& s, bool is_host) const {
     }
   }
   s.cur_players = host_cur_;
-  s.is_host = is_host && !RoomGateClosed() ? 1 : 0;
+  s.is_host = is_host && !RoomGateClosed(room_intent_) ? 1 : 0;
   std::snprintf(s.name, sizeof(s.name), "%s", host_name_[0] ? host_name_ : "MCLA");
   std::snprintf(s.gamertag, sizeof(s.gamertag), "%s", gamertag_[0] ? gamertag_ : "Player");
   s.xuid = xuid_;
@@ -411,6 +416,9 @@ void SetOnlineVersion(std::optional<uint32_t> version) {
 void SetRoomIntent(RoomIntent intent) {
   auto& client = OnlineClient::Get();
   std::lock_guard<std::mutex> lock(client.mutex_);
+  if (RoomGateClosed(intent)) {
+    intent = RoomIntent::kProtectedPending;
+  }
   const bool changed = client.room_intent_ != intent;
   client.room_intent_ = intent;
   client.dropped_deliveries_ = 0;
@@ -423,7 +431,7 @@ void SetRoomIntent(RoomIntent intent) {
 RoomGateStatus GetRoomGateStatus() {
   auto& client = OnlineClient::Get();
   std::lock_guard<std::mutex> lock(client.mutex_);
-  return {client.RoomGateClosed(), client.dropped_deliveries_};
+  return {RoomGateClosed(client.room_intent_), client.dropped_deliveries_};
 }
 
 void OnlineClient::SetSessionProps(const std::vector<SessionProp>& props) {
@@ -720,7 +728,7 @@ void OnlineClient::RecvLoop() {
               const uint32_t src_vip = message.addr;
               const uint16_t src_port = message.src_port;
               std::lock_guard<std::mutex> lock(mutex_);
-              if (RoomGateClosed()) {
+              if (RoomGateClosed(room_intent_)) {
                 ++dropped_deliveries_;
                 break;
               }

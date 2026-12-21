@@ -81,9 +81,8 @@ struct SessionInfo {
   // Profile XUID of this peer (0 if not signed in / unavailable). Identifies a
   // user across reconnects and IP changes; used by the admin panel.
   uint64_t xuid;
-  // Host session properties/contexts (see SessionProp). prop_count entries are
-  // valid; the rest are zero. Empty (prop_count == 0) for plain peers and for
-  // hosts that had not populated their property store yet.
+  // prop_count includes title properties followed by the optional online
+  // version and room marker, even for plain peers. Unused slots are zero.
   uint16_t prop_count;
   SessionProp props[kMaxSessionProps];
 };

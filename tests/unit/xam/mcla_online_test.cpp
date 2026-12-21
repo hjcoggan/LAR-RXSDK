@@ -874,6 +874,7 @@ REX_TEST_CASE("Online client: protected host follows the relay lease", "[xam][on
   CHECK(rex::xam::GetRoomGateStatus().dropped == 0);
   Deliver(relay);
   REQUIRE(WaitFor([&] { return sock.HasQueuedPackets(); }));
+  CHECK(rex::xam::GetRoomGateStatus().dropped == 0);
   check(LastSession(relay, mo::MsgType::kHeartbeat, 2), 5, 1);
 
   rex::xam::SetRoomIntent(Intent::kProtectedPending);
@@ -943,4 +944,64 @@ REX_TEST_CASE("Online client: room state survives reconnect until shutdown",
   session = LastSession(b, mo::MsgType::kRegister, 4);
   CHECK(session.prop_count == 0);
   CHECK(session.is_host == 1);
+}
+
+REX_TEST_CASE("Online client: unknown room intent withdraws the host", "[xam][online][rooms]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  client.SetSessionProps({});
+  client.RegisterHost(1, 2, 4, 1, "Host");
+  CHECK(LastSession(relay, mo::MsgType::kRegister, 2).is_host == 1);
+  rex::xam::SetRoomIntent(static_cast<rex::xam::RoomIntent>(2));
+  CHECK(rex::xam::GetRoomGateStatus().closed);
+  auto session = LastSession(relay, mo::MsgType::kRegister, 3);
+  CHECK(session.is_host == 0);
+  REQUIRE(session.prop_count == 1);
+  CHECK(session.props[0].id == mo::kRoomMarkerPropId);
+  CHECK(session.props[0].value == 3);
+}
+
+REX_TEST_CASE("Online client: pending blocks fallback delivery and resets drops on repeat",
+              "[xam][online][rooms]") {
+  rex::xam::SocketObject sock(rex::xam::kXAFInet, rex::xam::kXSockDgram, rex::xam::kXIPProtoUDP);
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  rex::xam::SetRoomIntent(rex::xam::RoomIntent::kProtectedPending);
+  client.OnBind(&sock, 2000, true);
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+  Deliver(relay);  // Port 1001 has no match, so delivery would use the fallback socket.
+  REQUIRE(WaitFor([] { return rex::xam::GetRoomGateStatus().dropped == 1; }));
+  CHECK_FALSE(sock.HasQueuedPackets());
+  rex::xam::SetRoomIntent(rex::xam::RoomIntent::kProtectedPending);
+  auto status = rex::xam::GetRoomGateStatus();
+  CHECK(status.closed);
+  CHECK(status.dropped == 0);
+  rex::xam::SetRoomIntent(rex::xam::RoomIntent::kOpen);
+  Deliver(relay);
+  REQUIRE(WaitFor([&] { return sock.HasQueuedPackets(); }));
+  CHECK(rex::xam::GetRoomGateStatus().dropped == 0);
+}
+
+REX_TEST_CASE("Online client: pending allows room title messages", "[xam][online][rooms]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  TitleCapture capture;
+  TitleHandlerScope handler(&capture);
+  PointAt(relay);
+  rex::xam::SetRoomIntent(rex::xam::RoomIntent::kProtectedPending);
+  auto& client = OnlineClient::Get();
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+  REQUIRE(relay.SendTitle(58, "x", 1));
+  REQUIRE(WaitFor([&] {
+    std::lock_guard<std::mutex> lock(capture.mutex);
+    return !capture.messages.empty();
+  }));
+  std::lock_guard<std::mutex> lock(capture.mutex);
+  CHECK(capture.messages.front().type == 58);
+  CHECK(capture.messages.front().body == std::vector<uint8_t>{'x'});
 }

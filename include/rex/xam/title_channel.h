@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 #include <rex/platform.h>
 
@@ -27,5 +28,27 @@ REX_XAM_API void SetTitleMessageHandler(TitleMessageHandler handler, void* conte
 // False when the type or size is out of range, or the client has no relay that
 // answered it (offline, or the server never answered). Any thread.
 REX_XAM_API bool SendTitleMessage(uint8_t type, const void* body, size_t len);
+
+// Match EncodeRoomMarker in rooms_protocol.h: capability in bit 0,
+// intent in bits 1 and 2. Map the game's 0/1/2 intents by name. Casting
+// pending (1) to this enum selects kOpen and opens the gate.
+// kClear omits the property. Unknown values are treated as pending.
+enum class RoomIntent : uint32_t {
+  kClear = 0,
+  kOpen = 1,
+  kProtectedPending = 3,
+  kProtectedActive = 5,
+};
+
+struct RoomGateStatus {
+  bool closed;
+  uint64_t dropped;
+};
+
+// Both settings survive reconnects. Shutdown clears them. Pass nullopt
+// to omit the version. Each intent call resets the delivery counter.
+REX_XAM_API void SetOnlineVersion(std::optional<uint32_t> version);
+REX_XAM_API void SetRoomIntent(RoomIntent intent);
+REX_XAM_API RoomGateStatus GetRoomGateStatus();
 
 }  // namespace rex::xam

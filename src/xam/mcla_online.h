@@ -32,6 +32,7 @@
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
 #include <rex/types.h>
+#include <rex/xam/title_channel.h>
 
 namespace rex::xam {
 
@@ -71,26 +72,6 @@ OnlineSettings& GetOnlineSettings();
 
 // Removes the settings from the registry again (module disconnect).
 void UnregisterOnlineSettings(ISettingsRegistry& registry);
-
-// Match EncodeRoomMarker in rooms_protocol.h: capability in bit 0,
-// intent in bits 1 and 2. kClear omits the property.
-enum class RoomIntent : uint32_t {
-  kClear = 0,
-  kOpen = 1,
-  kProtectedPending = 3,
-  kProtectedActive = 5,
-};
-
-struct RoomGateStatus {
-  bool closed;
-  uint64_t dropped;
-};
-
-// Both settings survive reconnects. Shutdown clears them. Pass nullopt
-// to omit the version. Each intent call resets the delivery counter.
-REX_XAM_API void SetOnlineVersion(std::optional<uint32_t> version);
-REX_XAM_API void SetRoomIntent(RoomIntent intent);
-REX_XAM_API RoomGateStatus GetRoomGateStatus();
 
 class OnlineClient {
  public:
@@ -186,7 +167,6 @@ class OnlineClient {
   friend void SetRoomIntent(RoomIntent intent);
   friend RoomGateStatus GetRoomGateStatus();
 
-  bool RoomGateClosed() const { return room_intent_ == RoomIntent::kProtectedPending; }
   void RecvLoop();
   void HeartbeatLoop();
   void ShutdownLocked();
