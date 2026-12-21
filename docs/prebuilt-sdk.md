@@ -27,15 +27,25 @@ files.
 
 ## What it builds
 
-| | Windows | Linux x86-64 |
-|---|---|---|
-| Built on | a Windows PC | Linux (WSL is fine): the kit's sysroot sets the glibc floor, not the machine |
-| Toolchain | llvm-mingw 20250709 (UCRT, x86-64): Clang 20, lld, libc++, mingw-w64 | the launcher's Linux build kit, revision 5: LLVM 20.1.8 + libc++, an Ubuntu 22.04 sysroot (glibc 2.35) |
-| Tools | CMake 4.4.4, Ninja 1.13.2 | the same |
-| Configure | `cmake --preset win-amd64`, Tracy off, tests off, no package registry write, Release | `cmake --preset linux-amd64`, the same options, `CMAKE_SYSROOT` and the LLVM `ar` family |
-| Vulkan | pinned Vulkan-Headers and VulkanMemoryAllocator submodules | the same pinned submodules |
-| Archive | `.zip` | `.tar.br` |
-| Toolchain label | `llvm-mingw-20250709` | `linux-kit-5` |
+| | Windows | Linux x86-64 | macOS arm64 |
+|---|---|---|---|
+| Built on | a Windows PC | Linux (WSL is fine): the kit's sysroot sets the glibc floor, not the machine | an Apple silicon Mac with macOS 26+, Command Line Tools or Xcode |
+| Toolchain | llvm-mingw 20250709 (UCRT, x86-64): Clang 20, lld, libc++, mingw-w64 | the launcher's Linux build kit, revision 5: LLVM 20.1.8 + libc++, an Ubuntu 22.04 sysroot (glibc 2.35) | Apple clang from the Mac's Command Line Tools (floor 17; the package records its major, libc++ and macOS SDK version) |
+| Tools | CMake 4.4.4, Ninja 1.13.2 | the same | CMake and Ninja from the launcher's Mac tools |
+| Configure | `cmake --preset win-amd64`, Tracy off, tests off, no package registry write, Release | `cmake --preset linux-amd64`, the same options, `CMAKE_SYSROOT` and the LLVM `ar` family | `cmake --preset mac-arm64`, no Vulkan, Tracy off, tests off, Release, arm64, macOS 26.0, `-Werror=unguarded-availability-new`, no package registry write; no host/Homebrew libraries |
+| Vulkan | pinned Vulkan-Headers and VulkanMemoryAllocator submodules | the same pinned submodules | none (Metal renderer; `REXGLUE_GPU_VULKAN=OFF`) |
+| Archive | `.zip` | `.tar.br` | `.tar.gz` (system libc++ only; `@rpath` libraries must be inside the package) |
+| Toolchain label | `llvm-mingw-20250709` | `linux-kit-5` | `macos-arm64` |
+
+The macOS shader compiler is a second archive of the same release: `lar-rxsdk-mac-dxc-<12>-v1.9.2609.tar.gz`,
+built from DirectXShaderCompiler v1.9.2609 (`01b62ad...`) for arm64/macOS 26.0 by `build-macos-dxc.sh`. It holds
+`lib/libdxcompiler.dylib`, the DXC licence files (`LICENSE.TXT`, `ThirdPartyNotices.txt`) and `dxc-macos.json`.
+The Mac SDK archive holds `lar-sdk-bundle.json` with the same commit, toolchain, architecture, target, options,
+`appleClangMajor`, `libcxxVersion`, `macosSdkVersion` and compiler lines. The Mac public headers and exported targets
+use `-fexperimental-library` (`std::jthread`, `std::stop_token`, `std::expected`, `std::format`, `std::ranges`), whose
+libc++ ABI is outside libc++'s ABI promise, so the launcher checks the Apple clang 17 floor and macOS 26 SDK and takes
+the prebuilt pair only when the player's Apple clang major equals `appleClangMajor`; otherwise it builds both from source
+with a plain reason.
 
 The pins (URL and SHA-256 of every tool) and the configure arguments are the launcher's own, copied step for step, so the
 SDK is the one the player's PC would have built. For Windows that is `Setup/Build/SdkStep.cs` and
@@ -75,11 +85,14 @@ upload makes the release (and the tag, on the built commit) if it is not there.
 |---|---|
 | `lar-rxsdk-prebuilt-<12>-windows-x86_64-llvm-mingw-20250709.zip` | the Windows SDK |
 | `lar-rxsdk-prebuilt-<12>-linux-x86_64-linux-kit-5.tar.br` | the Linux SDK |
+| `lar-rxsdk-prebuilt-<12>-macos-arm64.tar.gz` | the macOS arm64 SDK |
+| `lar-rxsdk-mac-dxc-<12>-v1.9.2609.tar.gz` | the pinned DirectXShaderCompiler library for macOS arm64 |
 | `<either file>.sha256` | its SHA-256 (`sha256sum` format) |
 | `sdk-prebuilt-<12>.json` | the entries for the launcher's release manifest, uploaded last |
 
-`sdk-prebuilt-<12>.json` is the launcher's `sdkPrebuilt` (Windows) and `sdkPrebuiltLinux` entries, for the platforms that
-were built:
+`sdk-prebuilt-<12>.json` is the launcher's `sdkPrebuilt` (Windows), `sdkPrebuiltLinux` (Linux), `sdkPrebuiltMac` (the Mac
+SDK, with `toolchain: macos-arm64`, `architecture: arm64`, `macosDeploymentTarget: 26.0`) and `sdkPrebuiltMacDxc` (the Mac
+shader compiler, with `dxcCommit`, `architecture`, `macosDeploymentTarget`) entries, for the platforms that were built:
 
 ```json
 {
@@ -96,9 +109,11 @@ were built:
 ```
 
 The json is the last thing a run adds, so **a release without it is not finished** (or one of its jobs failed before the
-end). A re-run for the same commit removes the old json first, rebuilds, replaces the two archives (`--clobber`) and adds
-the new json. One platform that fails does not stop the other: the json then has the entry of the one that was built (the
-run itself is red).
+end). An upload that only adds platforms to a release keeps the live json in place until the new json is uploaded; it
+uses `manifest.py --merge-existing <live json>` to keep the existing entries byte for byte. `upload.ps1` reads the live
+json first and refuses a json that would drop an entry the release already has. An upload that replaces an entry the live
+json names removes the old json first, uploads the changed archives (`--clobber`) and adds the new json. One platform that
+fails does not stop the other: the json then has the entry of the one that was built (the run itself is red).
 
 A `prepare` job fixes the commit (both builds use the same one) and makes the release; the two builds run in parallel and
 upload their files; a last job writes the json (and shows it in the run's summary). Nothing is changed in the repository.
@@ -155,6 +170,10 @@ For the SDK commit it is going to use (on the Experimental channel, the head of 
 3. otherwise takes `sdkPrebuilt` (Windows) or `sdkPrebuiltLinux` (Linux) from the json, which has the same fields as the
    manifest entry of the same name, downloads the archive from its `url`, checks its size and SHA-256, unpacks it into
    `sdk/` and reads `lar-sdk-bundle.json`.
+
+On the Mac it takes both `sdkPrebuiltMac` and `sdkPrebuiltMacDxc` (or the manifest's named pair on Stable), checks
+their SHA-256/size, the archives' `lar-sdk-bundle.json`/`dxc-macos.json`, the arm64/macOS 26.0 rule, the Apple clang
+major against the Mac's tools, and installs the SDK and `tools/dxc-1.9.2609-prebuilt/lib/libdxcompiler.dylib`.
 
 It refuses the SDK, and the setup builds nothing from it, when
 

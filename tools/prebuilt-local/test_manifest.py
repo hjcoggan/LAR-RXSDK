@@ -57,6 +57,21 @@ def run_manifest(outdir):
     return done
 
 
+def mac_sdk_bundle(**changes):
+    bundle = {"sdkCommit": COMMIT, "toolchain": "macos-arm64", "architecture": "arm64",
+              "macosDeploymentTarget": "26.0", "appleClangMajor": 21, "libcxxVersion": "2200.32.0",
+              "macosSdkVersion": "27.2"}
+    bundle.update(changes)
+    return bundle
+
+
+def mac_dxc_info(**changes):
+    info = {"dxcVersion": "v1.9.2609", "dxcCommit": "a" * 40, "architecture": "arm64",
+            "macosDeploymentTarget": "26.0", "appleClangMajor": 21, "libcxxVersion": "2200.32.0"}
+    info.update(changes)
+    return info
+
+
 class ManifestTest(unittest.TestCase):
     def make_windows_linux(self, outdir):
         windows_asset = f"lar-rxsdk-prebuilt-{SHORT}-windows-x86_64-llvm-mingw-20261202.zip"
@@ -116,12 +131,10 @@ class ManifestTest(unittest.TestCase):
             outdir = Path(temp)
             self.make_windows_linux(outdir)
             sdk_asset = f"lar-rxsdk-prebuilt-{SHORT}-macos-arm64.tar.gz"
-            mac_sdk_tar(outdir / sdk_asset, {"sdkCommit": COMMIT, "toolchain": "macos-arm64",
-                                             "architecture": "arm64", "macosDeploymentTarget": "26.0"},
+            mac_sdk_tar(outdir / sdk_asset, mac_sdk_bundle(),
                         extra=[("bin/rexglue", b"binary", 0o755), ("lib/librexbase.dylib", b"lib")])
             dxc_asset = f"lar-rxsdk-mac-dxc-{SHORT}-v1.9.2609.tar.gz"
-            mac_dxc_tar(outdir / dxc_asset, {"dxcVersion": "v1.9.2609", "dxcCommit": "a" * 40,
-                                             "architecture": "arm64", "macosDeploymentTarget": "26.0"},
+            mac_dxc_tar(outdir / dxc_asset, mac_dxc_info(),
                         extra=[("lib/libdxcompiler.dylib", b"dylib"), ("LICENSE-LLVM.txt", b"llvm"),
                                ("LICENSE-MIT.txt", b"mit")])
             done = run_manifest(outdir)
@@ -145,10 +158,12 @@ class ManifestTest(unittest.TestCase):
 
     def test_wrong_mac_bundle_or_dxc_json_is_refused(self):
         cases = (
-            ({"sdkCommit": COMMIT, "toolchain": "macos-arm64", "architecture": "x86_64", "macosDeploymentTarget": "26.0"}, "x86_64"),
-            ({"sdkCommit": COMMIT, "toolchain": "macos-arm64", "architecture": "arm64", "macosDeploymentTarget": "27.0"}, "27.0"),
-            ({"sdkCommit": COMMIT, "toolchain": "llvm-mingw", "architecture": "arm64", "macosDeploymentTarget": "26.0"}, "toolchain"),
-            ({"sdkCommit": "b" * 40, "toolchain": "macos-arm64", "architecture": "arm64", "macosDeploymentTarget": "26.0"}, "built from"),
+            (mac_sdk_bundle(architecture="x86_64"), "x86_64"),
+            (mac_sdk_bundle(macosDeploymentTarget="27.0"), "27.0"),
+            (mac_sdk_bundle(toolchain="llvm-mingw"), "toolchain"),
+            (mac_sdk_bundle(sdkCommit="b" * 40), "built from"),
+            (mac_sdk_bundle(appleClangMajor=16), "Apple clang major"),
+            (mac_sdk_bundle(libcxxVersion=""), "libcxxVersion"),
         )
         for bundle, expected in cases:
             with self.subTest(bundle=bundle), tempfile.TemporaryDirectory() as temp:
@@ -158,9 +173,11 @@ class ManifestTest(unittest.TestCase):
                 self.assertNotEqual(0, done.returncode)
                 self.assertIn(expected, done.stdout + done.stderr)
         dxc_cases = (
-            ({"dxcCommit": "not-a-hash", "architecture": "arm64", "macosDeploymentTarget": "26.0"}, "dxcCommit"),
-            ({"dxcCommit": "a" * 40, "architecture": "x86_64", "macosDeploymentTarget": "26.0"}, "x86_64"),
-            ({"dxcCommit": "a" * 40, "architecture": "arm64", "macosDeploymentTarget": "27.0"}, "27.0"),
+            (mac_dxc_info(dxcCommit="not-a-hash"), "dxcCommit"),
+            (mac_dxc_info(architecture="x86_64"), "x86_64"),
+            (mac_dxc_info(macosDeploymentTarget="27.0"), "27.0"),
+            (mac_dxc_info(appleClangMajor=16), "Apple clang major"),
+            (mac_dxc_info(libcxxVersion=""), "libcxxVersion"),
         )
         for info, expected in dxc_cases:
             with self.subTest(info=info), tempfile.TemporaryDirectory() as temp:
@@ -175,14 +192,62 @@ class ManifestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             outdir = Path(temp)
             sdk_asset = f"lar-rxsdk-prebuilt-{SHORT}-macos-arm64.tar.gz"
-            mac_sdk_tar(outdir / sdk_asset, {"sdkCommit": COMMIT, "toolchain": "macos-arm64",
-                                             "architecture": "arm64", "macosDeploymentTarget": "26.0"})
+            mac_sdk_tar(outdir / sdk_asset, mac_sdk_bundle())
             (outdir / "fragment-macos.json").write_text(json.dumps({"sdkPrebuiltMac": {
                 "asset": sdk_asset, "sha256": "0" * 64, "size": 1, "sdkCommit": COMMIT, "toolchain": "macos-arm64",
                 "architecture": "arm64", "macosDeploymentTarget": "26.0"}}), encoding="utf-8")
             done = run_manifest(outdir)
             self.assertNotEqual(0, done.returncode)
             self.assertIn("fragment-macos.json says sha256", done.stdout + done.stderr)
+
+    def test_merge_existing_keeps_its_entries_byte_for_byte(self):
+        with tempfile.TemporaryDirectory() as temp:
+            outdir = Path(temp)
+            self.make_windows_linux(outdir)
+            done = run_manifest(outdir)
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            name = f"sdk-prebuilt-{SHORT}.json"
+            existing_bytes = (outdir / name).read_bytes()
+            existing = json.loads(existing_bytes)
+            live_copy = outdir / "live.json"
+            live_copy.write_bytes(existing_bytes)
+            # A Mac-only out folder, as it comes from build-macos.sh + build-macos-dxc.sh.
+            for path in list(outdir.iterdir()):
+                if path.name != "live.json":
+                    path.unlink()
+            sdk_asset = f"lar-rxsdk-prebuilt-{SHORT}-macos-arm64.tar.gz"
+            mac_sdk_tar(outdir / sdk_asset, mac_sdk_bundle())
+            dxc_asset = f"lar-rxsdk-mac-dxc-{SHORT}-v1.9.2609.tar.gz"
+            mac_dxc_tar(outdir / dxc_asset, mac_dxc_info(),
+                        extra=[("lib/libdxcompiler.dylib", b"dylib"), ("LICENSE-LLVM.txt", b"llvm")])
+            done = subprocess.run([sys.executable, "-I", str(MANIFEST), COMMIT, str(outdir),
+                                   "--merge-existing", str(live_copy)],
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+            self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+            merged_bytes = (outdir / name).read_bytes()
+            merged = json.loads(merged_bytes)
+            self.assertEqual(list(merged), ["sdkPrebuilt", "sdkPrebuiltLinux", "sdkPrebuiltMac", "sdkPrebuiltMacDxc"])
+            self.assertEqual(existing["sdkPrebuilt"], merged["sdkPrebuilt"])
+            self.assertEqual(existing["sdkPrebuiltLinux"], merged["sdkPrebuiltLinux"])
+            body = existing_bytes.rstrip()[:-1].rstrip()
+            self.assertTrue(merged_bytes.startswith(body + b",\n"),
+                            "the live entries keep their exact bytes up to the final brace")
+            self.assertEqual(sdk_asset, merged["sdkPrebuiltMac"]["asset"])
+            self.assertEqual(dxc_asset, merged["sdkPrebuiltMacDxc"]["asset"])
+
+    def test_scripts_record_the_compiler_libcxx_and_build_flags(self):
+        here = Path(__file__).parent
+        sdk = (here / "build-macos.sh").read_text(encoding="utf-8")
+        dxc = (here / "build-macos-dxc.sh").read_text(encoding="utf-8")
+        for script in (sdk, dxc):
+            self.assertIn("DEPLOYMENT_TARGET=26.0", script)
+            self.assertIn("-Werror=unguarded-availability-new", script)
+        self.assertIn('BUNDLE_OPTIONS="REXGLUE_GPU_VULKAN=OFF REXGLUE_ENABLE_TRACY=OFF REXGLUE_BUILD_TESTS=OFF (no Vulkan on macOS), Release"', sdk)
+        self.assertIn('"appleClangMajor"', sdk)
+        self.assertIn('"libcxxVersion"', sdk)
+        self.assertIn('"macosSdkVersion"', sdk)
+        self.assertIn('"appleClangMajor"', dxc)
+        self.assertIn('"libcxxVersion"', dxc)
 
 
 if __name__ == "__main__":

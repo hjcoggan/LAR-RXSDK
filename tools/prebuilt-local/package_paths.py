@@ -23,6 +23,7 @@ def relocate(root):
         content, count = re.subn(r"(?m)^prefix=.*$", lambda _, prefix=relative: "prefix=${pcfiledir}/" + prefix, content)
         if count != 1:
             raise ValueError(f"{path} must have exactly one prefix")
+        # Python 3.9 (the Mac's /usr/bin/python3) needs the newline argument passed explicitly.
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
 

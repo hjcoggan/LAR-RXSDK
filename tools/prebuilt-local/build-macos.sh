@@ -95,6 +95,10 @@ SDK_CLANG=$(xcrun --find clang) || die "xcrun could not find clang. Select the C
 SDK_CLANGXX=$(xcrun --find clang++) || die "xcrun could not find clang++."
 CLANG_LINE=$("${SDK_CLANG}" --version | head -n 1)
 CLANGXX_LINE=$("${SDK_CLANGXX}" --version | head -n 1)
+CLANG_MAJOR=$(printf '%s' "${CLANG_LINE}" | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')
+[ -n "${CLANG_MAJOR}" ] || die "Could not read the Apple clang major version from: ${CLANG_LINE}"
+MACOS_SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version) || die "xcrun could not read the macOS SDK version."
+[ -n "${MACOS_SDK_VERSION}" ] || die "xcrun returned no macOS SDK version."
 echo "host: $(uname -srm), ${JOBS} jobs"
 echo "compiler: ${CLANG_LINE}"
 
@@ -169,7 +173,7 @@ echo "Release tag ${RELEASE_TAG}, asset ${asset}"
 phase "3/8 configure"
 jobs_args=()
 if [ -n "${JOBS}" ]; then jobs_args=(--parallel "${JOBS}"); fi
-C_FLAGS="-march=armv8-a -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
+C_FLAGS="-march=armv8-a -Werror=unguarded-availability-new -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
 CXX_FLAGS="${C_FLAGS}"
 # The launcher's Mac SDK configure (MacSdkBuild) plus explicit deployment target/architecture, prefix maps and
 # package-registry off. Host libraries are kept out: SDL's HIDAPI libusb is off and /opt/homebrew and /usr/local
@@ -209,14 +213,19 @@ python3 -I "${SCRIPT_DIR}/package_paths.py" relocate "${SDK}"
 # ---------------------------------------------------------------------------------------------------------------
 phase "6/8 bundle info and checks"
 BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%S.0000000Z)
+LIBCXX_VERSION=$(otool -L "${SDK}/bin/rexglue" | sed -n 's/.*libc++\.1\.dylib.*current version \([0-9.]*\).*/\1/p' | head -n 1)
+[ -n "${LIBCXX_VERSION}" ] || die "Could not read the libc++ version from ${SDK}/bin/rexglue."
 WHAT="${BUNDLE_WHAT}" SDK_COMMIT="${SDK_COMMIT}" TOOLCHAIN="${TOOLCHAIN}" BUILT_AT="${BUILT_AT}" OPTIONS="${BUNDLE_OPTIONS}" \
 ARCH="${ARCH}" TARGET="${DEPLOYMENT_TARGET}" CLANG_LINE="${CLANG_LINE}" CLANGXX_LINE="${CLANGXX_LINE}" \
+CLANG_MAJOR="${CLANG_MAJOR}" LIBCXX_VERSION="${LIBCXX_VERSION}" MACOS_SDK_VERSION="${MACOS_SDK_VERSION}" \
 python3 -I -c '
 import json, os, sys
 info = {"what": os.environ["WHAT"], "sdkCommit": os.environ["SDK_COMMIT"], "toolchain": os.environ["TOOLCHAIN"],
         "builtAt": os.environ["BUILT_AT"], "options": os.environ["OPTIONS"],
         "architecture": os.environ["ARCH"], "macosDeploymentTarget": os.environ["TARGET"],
-        "compiler": {"c": os.environ["CLANG_LINE"], "cxx": os.environ["CLANGXX_LINE"]}}
+        "compiler": {"c": os.environ["CLANG_LINE"], "cxx": os.environ["CLANGXX_LINE"]},
+        "appleClangMajor": int(os.environ["CLANG_MAJOR"]), "libcxxVersion": os.environ["LIBCXX_VERSION"],
+        "macosSdkVersion": os.environ["MACOS_SDK_VERSION"]}
 json.dump(info, sys.stdout, indent=2)
 sys.stdout.write("\n")
 ' > "${SDK}/lar-sdk-bundle.json"
@@ -274,7 +283,22 @@ check_macho() {
   while IFS= read -r dep; do
     [ -n "${dep}" ] || continue
     case "${dep}" in
-      /usr/lib/*|/System/Library/*|/Library/Apple/*|@rpath/*|@loader_path/*|@executable_path/*) ;;
+      /usr/lib/*|/System/Library/*|/Library/Apple/*) ;;
+      @rpath/*)
+        resolved_dep="${SDK}/lib/${dep#@rpath/}"
+        [ -e "${resolved_dep}" ] || die "${path#"${SDK}/"} has @rpath dependency ${dep}, which is not in the package (expected lib/${dep#@rpath/})."
+        ;;
+      @loader_path/*|@executable_path/*)
+        if [ "${dep#@loader_path/}" != "${dep}" ]; then
+          resolved_dep="$(cd "$(dirname "${path}")" && pwd -P)/${dep#@loader_path/}"
+        else
+          resolved_dep="${SDK}/bin/${dep#@executable_path/}"
+        fi
+        case "${resolved_dep}" in
+          "${root}"/*) [ -e "${resolved_dep}" ] || die "${path#"${SDK}/"} depends on ${dep}, which is not in the package." ;;
+          *) die "${path#"${SDK}/"} depends on ${dep}, which leaves the package." ;;
+        esac
+        ;;
       *) die "${path#"${SDK}/"} depends on ${dep}, which is not a system or SDK library." ;;
     esac
   done <<< "${deps}"

@@ -31,7 +31,7 @@ repeats from the launcher (`tools.json`, `tools-linux.json`, `SdkStep`, `LinuxBu
 | `build-linux.sh <sha> <outdir>` | the workflow's `linux` job: the launcher's kit, `.tar.br`, `.sha256` | Linux or WSL |
 | `build-macos.sh <sha> <outdir>` | the macOS Apple silicon SDK: Apple clang, `.tar.gz`, `.sha256`, `fragment-macos.json` | macOS 26+, Apple silicon, Command Line Tools or Xcode |
 | `build-macos-dxc.sh <sdk-sha> <outdir>` | the pinned DirectXShaderCompiler v1.9.2609 library for macOS arm64: `.tar.gz`, `.sha256`, `fragment-macos-dxc.json` | the same Mac |
-| `manifest.py <sha> <outdir>` | the workflow's `manifest` job: `sdk-prebuilt-<12>.json` | Python 3, either side |
+| `manifest.py <sha> <outdir> [--merge-existing FILE]` | the workflow's `manifest` job: `sdk-prebuilt-<12>.json` (`--merge-existing` keeps the entries already in a live json, byte for byte) | Python 3, either side |
 | `upload.ps1 -Commit <sha> -Out <dir> [-DryRun]` | makes the release if needed, uploads the files, the json last | Windows, needs `gh` signed in |
 
 ## Order
@@ -102,6 +102,15 @@ GitHub, and the release's tag is made on it. Use one short `<out folder>` for ev
    `lar-sdk-bundle.json`, the Mac tar.gz's `lar-sdk-bundle.json` and `dxc-macos.json`, and writes
    `sdk-prebuilt-<12>.json` with an entry for each platform that is there (`sdkPrebuilt`, `sdkPrebuiltLinux`,
    `sdkPrebuiltMac` and `sdkPrebuiltMacDxc`; one platform alone is fine; the launcher builds the rest on the player's PC).
+   To add platforms to a release that already has a json (for example Mac packages for a commit that already
+   publishes Windows and Linux), download the live `sdk-prebuilt-<12>.json` and pass it with `--merge-existing`:
+
+   ```
+   python -I "<SDK checkout>/tools/prebuilt-local/manifest.py" "<40 digits>" "<out folder>" `
+     --merge-existing "<downloaded sdk-prebuilt-<12>.json>"
+   ```
+
+   The entries that are not built here are copied byte for byte and the new entries are added after them.
 
 5. **Upload**, the main session only (it writes to GitHub). First `-DryRun`, then for real:
 
@@ -109,30 +118,18 @@ GitHub, and the release's tag is made on it. Use one short `<out folder>` for ev
    powershell -NoProfile -ExecutionPolicy Bypass -File .\upload.ps1 -Commit '<40 digits>' -Out '<out folder>' -DryRun
    ```
 
-   It checks the account's push access and that the commit exists on GitHub, checks the files against the json, makes the
-   pre-release `sdk-<12>` (title "Prebuilt SDK <12>", the workflow's text, `--latest=false`, tag on the commit) if it is
-   missing, deletes an old `sdk-prebuilt-<12>.json` if the release exists, uploads the archives and `.sha256` files with
-   `--clobber`, then the json last, then reads the release back and compares names and sizes.
+   It checks the account's push access and that the commit exists on GitHub, reads the live `sdk-prebuilt-<12>.json`
+   first and refuses a json that would drop an entry the live release has (use `--merge-existing` above), checks the
+   files against the json, makes the pre-release `sdk-<12>` (title "Prebuilt SDK <12>", the workflow's text,
+   `--latest=false`, tag on the commit) if it is missing, uploads the archives and `.sha256` files that are new or
+   changed with `--clobber`, then the json last, then reads the release back and compares names and sizes. An upload
+   that only adds entries keeps the live json in place while its archives upload; one that replaces an entry the live
+   json names takes the old json away first, so the release reads as unfinished until the new json is uploaded.
 
 6. Afterwards delete `<out>\work` (several GB), in WSL `~/prebuilt-sdk-work/<commit>` and on the Mac
    `$WORK_BASE/<commit>` and `$WORK_BASE/dxc-1.9.2609`.
 
 ## Time and space (estimates, none of this has been run end to end)
-
-| | Apple silicon Mac |
-|---|---|
-| Clone and submodules | about 1 min |
-| Configure | about 15 s |
-| SDK build, install and pack | about 2 min (a 7.4 MB `.tar.gz`) |
-| Shader compiler (DirectXShaderCompiler v1.9.2609) | about 4 to 5 min |
-| Disk | about 3 GB in `work`, about 25 MB of results |
-
-The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0, the system libc++ (no C++ runtime is
-shipped by the SDK), the exported headers and targets (including `-fexperimental-library` on `rexbase`), and no
-dependency outside the system libraries and the SDK itself (`otool -L` on every binary). The launcher records and
-checks the architecture, deployment target, commit and build options; it records but does not compare the Apple clang
-version, because the package's ABI is the system libc++ (the SDK's own Apple clang floor of 17 applies when the game
-builds).
 
 | | Windows | Linux (WSL) |
 |---|---|---|
@@ -144,6 +141,24 @@ builds).
 | Disk | 2 to 3 GB in `work`, a 19 MB result | the same, plus about 1.5 GB for the kit |
 
 The WSL VM gets half of the PC's RAM by default; if the Linux build runs out of memory use `JOBS=8` (or lower).
+
+| | Apple silicon Mac |
+|---|---|
+| Clone and submodules | about 1 min |
+| Configure | about 15 s |
+| SDK build, install and pack | about 2 min (a 7.4 MB `.tar.gz`) |
+| Shader compiler (DirectXShaderCompiler v1.9.2609) | about 4 to 5 min |
+| Disk | about 3 GB in `work`, about 25 MB of results |
+
+The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0 (built with `-Werror=unguarded-availability-new`),
+the system libc++ (no C++ runtime is shipped by the SDK), the exported headers and targets (including
+`-fexperimental-library` on `rexbase`), and no dependency outside the system libraries and the SDK itself (`otool -L` on
+every binary; every `@rpath` name must be a library inside the package). The public headers use `std::jthread`,
+`std::stop_token`, `std::expected`, `std::format` and `std::ranges`, whose libc++ ABI is outside libc++'s ABI promise;
+the launcher therefore takes the prebuilt packages only when the Mac's Apple clang major is the one recorded in the
+bundle (`appleClangMajor`), after checking the Apple clang 17 floor and macOS 26 SDK. Otherwise it builds both here with
+a plain reason. The bundle also records `libcxxVersion`, `macosSdkVersion` and the compiler lines; the architecture,
+deployment target, commit and build options are checked.
 
 ## What differs from the workflow
 
@@ -200,6 +215,8 @@ The WSL VM gets half of the PC's RAM by default; if the Linux build runs out of 
 - The pieces that were tested without a build: the pin comparison with the workflow (it refuses a changed pin), the
   FFmpeg and libmspack edits on copies of the real files, the zip writer, the kit pieces' hashes and unpacking.
 - macOS: `build-macos.sh` and `build-macos-dxc.sh` were run on an M4 Mac mini (macOS 27.2.1, Apple clang
-  21.0.0, Command Line Tools) and their packages were used by a launcher setup on the same Mac; `test_manifest.py`
+  21.0.0, libc++ 2200.32.0, Command Line Tools) and their packages were used by a launcher setup on the same Mac;
+  no other Mac or Apple clang version has been tested (the launcher checks the Apple clang 17 floor and requires the
+  player's Apple clang major to equal the package's); `test_manifest.py`
   pins the Windows and Linux json output byte for byte and covers the Mac entries and refusals; `test_package_paths.py`
   covers the `macos_workspace` root category.

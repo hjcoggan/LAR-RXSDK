@@ -114,9 +114,60 @@ foreach ($key in 'sdkPrebuilt', 'sdkPrebuiltLinux', 'sdkPrebuiltMac', 'sdkPrebui
 }
 if ($entries.Count -eq 0) { throw "$manifestName has no entry." }
 
+# ---- The release and its live json: never drop an entry the release already publishes ----
+$view = Get-GhText -Arguments @('release', 'view', $tag, '--json', 'assets')
+$releaseExists = $view.ExitCode -eq 0
+$live = $null
+$liveAssets = @{}
+if ($releaseExists) {
+    $existing = ($view.Output -join "`n") | ConvertFrom-Json
+    foreach ($asset in $existing.assets) { $liveAssets[[string]$asset.name] = [int64]$asset.size }
+    if ($liveAssets.ContainsKey($manifestName)) {
+        $liveDir = Join-Path ([IO.Path]::GetTempPath()) ("lar-live-$short-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $liveDir | Out-Null
+        try {
+            $download = Get-GhText -Arguments @('release', 'download', $tag, '--pattern', $manifestName, '--dir', $liveDir, '--clobber')
+            if ($download.ExitCode -ne 0) { throw "Could not read the live $manifestName to compare with: $($download.Output -join ' ')" }
+            $livePath = Join-Path $liveDir $manifestName
+            if (-not (Test-Path -LiteralPath $livePath)) { throw "The live manifest download did not write $livePath." }
+            $live = [IO.File]::ReadAllText($livePath) | ConvertFrom-Json
+        } finally { Remove-Item -LiteralPath $liveDir -Recurse -Force -ErrorAction SilentlyContinue }
+        foreach ($key in 'sdkPrebuilt', 'sdkPrebuiltLinux', 'sdkPrebuiltMac', 'sdkPrebuiltMacDxc') {
+            if ($null -ne $live.$key -and $null -eq $manifest.$key) {
+                throw "The live $manifestName lists $key, which this $manifestName would drop. Merge the live entries first (manifest.py $sha $OutRoot --merge-existing <downloaded $manifestName>); nothing was uploaded."
+            }
+        }
+        $replacing = $false
+        foreach ($key in 'sdkPrebuilt', 'sdkPrebuiltLinux', 'sdkPrebuiltMac', 'sdkPrebuiltMacDxc') {
+            $liveEntry = $live.$key
+            $localEntry = $manifest.$key
+            if ($null -ne $liveEntry -and $null -ne $localEntry) {
+                if (($liveEntry | ConvertTo-Json -Depth 8 -Compress) -ne ($localEntry | ConvertTo-Json -Depth 8 -Compress)) { $replacing = $true }
+            }
+        }
+        Write-Host "The release $tag exists with $manifestName; every entry it names is kept in this upload."
+        if ($replacing) {
+            Write-Host 'This upload replaces an entry the live json names; the old json is taken away first so the release reads as unfinished while its archives change.'
+            Invoke-GhWrite -What 'gh release delete-asset' -Arguments @('release', 'delete-asset', $tag, $manifestName, '--yes')
+        }
+    } else {
+        Write-Host "The release $tag exists; it has no $manifestName yet, so the new one is added last."
+    }
+}
+
 $assetFiles = @()
 foreach ($item in $entries) {
     $entry = $item.Entry
+    if ($null -ne $live) {
+        $liveEntry = $live.($item.Key)
+        if ($null -ne $liveEntry -and
+            (($liveEntry | ConvertTo-Json -Depth 8 -Compress) -eq ($entry | ConvertTo-Json -Depth 8 -Compress)) -and
+            $liveAssets.ContainsKey([string]$entry.asset) -and $liveAssets[[string]$entry.asset] -eq [int64]$entry.size) {
+            $label = if ($item.Key -eq 'sdkPrebuiltMacDxc') { "dxc $($entry.dxcCommit)" } else { "toolchain $($entry.toolchain)" }
+            Write-Host ('{0}: {1}  {2}  is already on the release; not uploaded again' -f $item.Key, $entry.asset, $label)
+            continue
+        }
+    }
     $archive = Join-Path $OutRoot $entry.asset
     $shaFile = $archive + '.sha256'
     foreach ($needed in @($archive, $shaFile)) {
@@ -152,16 +203,7 @@ foreach ($item in $entries) {
 $manifestFile = [pscustomobject]@{ Name = $manifestName; Path = $manifestPath; Size = (Get-Item -LiteralPath $manifestPath).Length }
 
 # ---- The release (the workflow's "Make the release if it is not there") ----
-$view = Get-GhText -Arguments @('release', 'view', $tag, '--json', 'assets')
-if ($view.ExitCode -eq 0) {
-    Write-Host "The release $tag exists; this replaces its files."
-    # The json tells the launcher that the release is complete and is written last: take the old one away now.
-    $existing = ($view.Output -join "`n") | ConvertFrom-Json
-    $existingNames = @($existing.assets | ForEach-Object { $_.name })
-    if ($existingNames -contains $manifestName) {
-        Invoke-GhWrite -What 'gh release delete-asset' -Arguments @('release', 'delete-asset', $tag, $manifestName, '--yes')
-    }
-} else {
+if (-not $releaseExists) {
     # The workflow's release text, word for word.
     $notes = (@(
             "Prebuilt LAR-RXSDK, built from commit $sha.",
@@ -194,7 +236,11 @@ if ($view.ExitCode -eq 0) {
 $archiveArguments = @('release', 'upload', $tag)
 foreach ($file in $assetFiles) { $archiveArguments += $file.Path }
 $archiveArguments += '--clobber'
-Invoke-GhWrite -What 'Uploading the archives' -Arguments $archiveArguments
+if ($assetFiles.Count -gt 0) {
+    Invoke-GhWrite -What 'Uploading the archives' -Arguments $archiveArguments
+} else {
+    Write-Host 'No archive changed; only the json is uploaded.'
+}
 Invoke-GhWrite -What "Uploading $manifestName" -Arguments @('release', 'upload', $tag, $manifestPath, '--clobber')
 
 # ---- Read it back ----

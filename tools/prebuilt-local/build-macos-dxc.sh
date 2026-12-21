@@ -8,7 +8,7 @@
 #   <sdkCommit>  the 40-digit LAR-RXSDK commit whose release carries this file
 #   <outdir>     receives lar-rxsdk-mac-dxc-<12>-v1.9.2609.tar.gz, its .sha256 and fragment-macos-dxc.json
 #
-# Environment (all optional): JOBS, WORK_BASE, DXC_REPO_URL, PRIVATE_ROOTS_FILE, CLEAN=1, SKIP_LINK_CHECK=1.
+# Environment (all optional): JOBS, WORK_BASE, DXC_REPO_URL, PRIVATE_ROOTS_FILE, CLEAN=1.
 
 set -euo pipefail
 
@@ -70,6 +70,10 @@ for tool in git python3 cmake ninja xcrun otool file tar; do
 done
 SDK_CLANG=$(xcrun --find clang) || die "xcrun could not find clang."
 CLANG_LINE=$("${SDK_CLANG}" --version | head -n 1)
+CLANG_MAJOR=$(printf '%s' "${CLANG_LINE}" | sed -nE 's/.*clang version ([0-9]+)\..*/\1/p')
+[ -n "${CLANG_MAJOR}" ] || die "Could not read the Apple clang major version from: ${CLANG_LINE}"
+MACOS_SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version) || die "xcrun could not read the macOS SDK version."
+[ -n "${MACOS_SDK_VERSION}" ] || die "xcrun returned no macOS SDK version."
 echo "host: $(uname -srm), ${JOBS} jobs"
 echo "compiler: ${CLANG_LINE}"
 
@@ -107,7 +111,7 @@ fi
 echo "DXC commit ${DXC_COMMIT}"
 
 phase "3/7 configure"
-C_FLAGS="-ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
+C_FLAGS="-Werror=unguarded-availability-new -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
 CXX_FLAGS="${C_FLAGS}"
 jobs_args=()
 if [ -n "${JOBS}" ]; then jobs_args=(--parallel "${JOBS}"); fi
@@ -151,13 +155,17 @@ for file in "${SRC}"/*; do
 done
 [ "${licences}" -gt 0 ] || die "No licence file was found in the DirectXShaderCompiler source tree."
 BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%S.0000000Z)
+LIBCXX_VERSION=$(otool -L "${STAGE}/lib/libdxcompiler.dylib" | sed -n 's/.*libc++\.1\.dylib.*current version \([0-9.]*\).*/\1/p' | head -n 1)
+[ -n "${LIBCXX_VERSION}" ] || die "Could not read the libc++ version from libdxcompiler.dylib."
 DXC_VERSION="${DXC_VERSION}" DXC_COMMIT="${DXC_COMMIT}" ARCH="${ARCH}" TARGET="${DEPLOYMENT_TARGET}" BUILT_AT="${BUILT_AT}" CLANG_LINE="${CLANG_LINE}" \
+CLANG_MAJOR="${CLANG_MAJOR}" LIBCXX_VERSION="${LIBCXX_VERSION}" MACOS_SDK_VERSION="${MACOS_SDK_VERSION}" \
 python3 -I -c '
 import json, os, sys
 info = {"what": "DirectXShaderCompiler library for the LARecomp Mac setup", "dxcVersion": os.environ["DXC_VERSION"],
         "dxcCommit": os.environ["DXC_COMMIT"], "architecture": os.environ["ARCH"],
         "macosDeploymentTarget": os.environ["TARGET"], "builtAt": os.environ["BUILT_AT"],
-        "compiler": os.environ["CLANG_LINE"]}
+        "compiler": os.environ["CLANG_LINE"], "appleClangMajor": int(os.environ["CLANG_MAJOR"]),
+        "libcxxVersion": os.environ["LIBCXX_VERSION"], "macosSdkVersion": os.environ["MACOS_SDK_VERSION"]}
 json.dump(info, sys.stdout, indent=2)
 sys.stdout.write("\n")
 ' > "${STAGE}/dxc-macos.json"
@@ -169,7 +177,13 @@ deps=$(otool -L "${STAGE}/lib/libdxcompiler.dylib" | awk 'NR > 1 { print $1 }')
 while IFS= read -r dep; do
   [ -n "${dep}" ] || continue
   case "${dep}" in
-    /usr/lib/*|/System/Library/*|/Library/Apple/*|@rpath/*|@loader_path/*) ;;
+    /usr/lib/*|/System/Library/*|/Library/Apple/*) ;;
+    @rpath/*)
+      resolved_dep="${STAGE}/lib/${dep#@rpath/}"
+      [ -e "${resolved_dep}" ] || die "libdxcompiler.dylib has @rpath dependency ${dep}, which is not in the package."
+      ;;
+    @loader_path/*|@executable_path/*)
+      die "libdxcompiler.dylib depends on ${dep}; a package-relative dependency is not expected for this library." ;;
     *) die "libdxcompiler.dylib depends on ${dep}, which is not a system library." ;;
   esac
 done <<< "${deps}"
