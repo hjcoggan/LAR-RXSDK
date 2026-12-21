@@ -32,7 +32,7 @@ files.
 | Built on | a Windows PC | Linux (WSL is fine): the kit's sysroot sets the glibc floor, not the machine | an Apple silicon Mac with macOS 26+, Command Line Tools or Xcode |
 | Toolchain | llvm-mingw 20250709 (UCRT, x86-64): Clang 20, lld, libc++, mingw-w64 | the launcher's Linux build kit, revision 5: LLVM 20.1.8 + libc++, an Ubuntu 22.04 sysroot (glibc 2.35) | Apple clang from the Mac's Command Line Tools (floor 17; the package records its major, libc++ and macOS SDK version) |
 | Tools | CMake 4.4.4, Ninja 1.13.2 | the same | CMake and Ninja from the launcher's Mac tools |
-| Configure | `cmake --preset win-amd64`, Tracy off, tests off, no package registry write, Release | `cmake --preset linux-amd64`, the same options, `CMAKE_SYSROOT` and the LLVM `ar` family | `cmake --preset mac-arm64`, no Vulkan, Tracy off, tests off, Release, arm64, macOS 26.0, `-Werror=unguarded-availability-new` on C, C++, OBJC and OBJCXX, no package registry write; no host/Homebrew libraries |
+| Configure | `cmake --preset win-amd64`, Tracy off, tests off, no package registry write, Release | `cmake --preset linux-amd64`, the same options, `CMAKE_SYSROOT` and the LLVM `ar` family | `cmake --preset mac-arm64`, no Vulkan, Tracy off, tests off, Release, arm64, macOS 26.0, no package registry write; no host/Homebrew libraries; the script passes `-Werror=unguarded-availability-new` and prefix maps to C, C++, OBJC and OBJCXX, but SDL3's CMake adds `-w`, so inside SDL3 that flag is off (audited with `-w` removed: no availability diagnostics) |
 | Vulkan | pinned Vulkan-Headers and VulkanMemoryAllocator submodules | the same pinned submodules | none (Metal renderer; `REXGLUE_GPU_VULKAN=OFF`) |
 | Archive | `.zip` | `.tar.br` | `.tar.gz` (system libc++ only; `@rpath` libraries must be inside the package) |
 | Toolchain label | `llvm-mingw-20250709` | `linux-kit-5` | `macos-arm64` |
@@ -50,6 +50,14 @@ compiles with and without it; older libc++ kept some of these types behind the f
 the Apple clang 17 floor and macOS 26 SDK and takes the prebuilt pair only when the player's Apple clang major equals
 `appleClangMajor` (there is no macOS 26 or older-clang evidence here); otherwise it builds both from source with a plain
 reason.
+
+Availability audit (no package change): SDL3's own `thirdparty/CMakeLists.txt` adds `-w` to its targets, which turns
+off the `-Werror=unguarded-availability-new` the script passes. On the build Mac (Apple clang 21, macOS 27.2 SDK) the
+21 Objective-C compile commands from `ninja -t commands` were rerun with `-w` removed and `-fsyntax-only`: all 21
+finished with exit 0, 0 failures and 0 `unguarded-availability` diagnostics. The flag therefore covers the SDK's own
+C/C++ targets and third-party targets built without `-w`, and SDL3's Cocoa/CoreAudio/GameController files are covered
+by that audit (on this SDK and compiler only). The DirectXShaderCompiler build has no Objective-C sources and no
+`-w` commands (`1182` compile commands carry the availability flag).
 
 The pins (URL and SHA-256 of every tool) and the configure arguments are the launcher's own, copied step for step, so the
 SDK is the one the player's PC would have built. For Windows that is `Setup/Build/SdkStep.cs` and

@@ -195,6 +195,22 @@ while ($true) {
                     throw "The live $manifestName lists $($prop.Name), which this $manifestName would drop. Merge the live entries first (manifest.py $sha $OutRoot --merge-existing <downloaded $manifestName>); nothing was uploaded."
                 }
             }
+            $allKeys = New-Object System.Collections.Generic.List[string]
+            foreach ($prop in $live.PSObject.Properties) { if (-not $allKeys.Contains($prop.Name)) { $allKeys.Add($prop.Name) } }
+            foreach ($item in $entries) { if (-not $allKeys.Contains($item.Key)) { $allKeys.Add($item.Key) } }
+            foreach ($key in ($allKeys | Sort-Object)) {
+                $liveEntry = $live.($key)
+                $localEntry = $manifest.($key)
+                if ($null -eq $liveEntry) {
+                    Write-Host "adding $key`: $($localEntry.asset) sha256 $($localEntry.sha256)"
+                } elseif ($null -eq $localEntry) {
+                    Write-Host "removing $key`: $($liveEntry.asset) sha256 $($liveEntry.sha256)"
+                } elseif (($liveEntry | ConvertTo-Json -Depth 8 -Compress) -eq ($localEntry | ConvertTo-Json -Depth 8 -Compress)) {
+                    Write-Host "keeping $key`: $($localEntry.asset) sha256 $($localEntry.sha256)"
+                } else {
+                    Write-Host "replacing $key`: $($liveEntry.asset) sha256 $($liveEntry.sha256) -> $($localEntry.asset) sha256 $($localEntry.sha256)"
+                }
+            }
             $replacing = $false
             foreach ($prop in $live.PSObject.Properties) {
                 if ($null -eq $prop.Value) { continue }
@@ -211,6 +227,36 @@ while ($true) {
             }
         } else {
             Write-Host "The release $tag exists; it has no $manifestName yet, so the new one is added last."
+            # No live json: do not let a json that leaves archives already on the release unlisted go up
+            # (the state after a failed json upload or a failed replacement).
+            $listedOnRelease = @{}
+            foreach ($item in $entries) {
+                $listedOnRelease[[string]$item.Entry.asset] = $true
+                $listedOnRelease[[string]$item.Entry.asset + '.sha256'] = $true
+            }
+            $unlisted = @()
+            foreach ($name in $liveAssets.Keys) {
+                if ([string]$name -eq $manifestName) { continue }
+                if (-not $listedOnRelease.ContainsKey([string]$name)) { $unlisted += [string]$name }
+            }
+            $matchesBackup = $false
+            if (Test-Path -LiteralPath $liveBackupPath) {
+                try {
+                    $backup = [IO.File]::ReadAllText($liveBackupPath) | ConvertFrom-Json
+                    $matchesBackup = $true
+                    foreach ($prop in $backup.PSObject.Properties) {
+                        $localEntry = $manifest.($prop.Name)
+                        if ($null -eq $localEntry -or
+                            (($prop.Value | ConvertTo-Json -Depth 8 -Compress) -ne ($localEntry | ConvertTo-Json -Depth 8 -Compress))) {
+                            $matchesBackup = $false
+                            break
+                        }
+                    }
+                } catch { $matchesBackup = $false }
+            }
+            if (-not $matchesBackup -and $unlisted.Count -gt 0) {
+                throw "The release $tag has no $manifestName but holds $($unlisted -join ', '), which this $manifestName does not list. Merge those platforms first or restore the saved live json ($liveBackupPath); nothing was uploaded."
+            }
         }
     }
 
@@ -320,18 +366,30 @@ foreach ($file in $expectedListing) {
 }
 $expectedListing = $evaluated
 
+# ---- The archives and their .sha256 files, then the json last ----
+$recovery = "gh release upload $tag `"$manifestPath`" --clobber"
+$liveRecovery = if (Test-Path -LiteralPath $liveBackupPath) { "gh release upload $tag `"$liveBackupPath`" --clobber" } else { $null }
 # When an entry the live json names changes, its json goes away only now, after everything was validated.
 if ($deleteOldJson) {
     Invoke-GhWrite -What 'gh release delete-asset' -Arguments @('release', 'delete-asset', $tag, $manifestName, '--yes')
 }
-
-# ---- The archives and their .sha256 files, then the json last ----
-$recovery = "gh release upload $tag `"$manifestPath`" --clobber"
 if ($assetFiles.Count -gt 0) {
     $archiveArguments = @('release', 'upload', $tag)
     foreach ($file in $assetFiles) { $archiveArguments += $file.Path }
     $archiveArguments += '--clobber'
-    Invoke-GhWrite -What 'Uploading the archives' -Arguments $archiveArguments
+    try {
+        Invoke-GhWrite -What 'Uploading the archives' -Arguments $archiveArguments
+    } catch {
+        Write-Host 'An archive upload failed.'
+        if ($deleteOldJson) {
+            Write-Host "The old $manifestName was already taken away; the release has no $manifestName now."
+            if ($liveRecovery) { Write-Host "Restore the previous json with: $liveRecovery" }
+        } else {
+            Write-Host "The live $manifestName is still in place."
+        }
+        Write-Host "Recovery: fix the archive upload and rerun, or put the local json back with: $recovery"
+        throw
+    }
 } else {
     Write-Host 'No archive changed; only the json is uploaded.'
 }

@@ -161,8 +161,10 @@ The WSL VM gets half of the PC's RAM by default; if the Linux build runs out of 
 | Shader compiler (DirectXShaderCompiler v1.9.2609) | about 4 to 5 min |
 | Disk | about 3 GB in `work`, about 25 MB of results |
 
-The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0 (built with `-Werror=unguarded-availability-new`
-on C, C++, OBJC and OBJCXX),
+The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0 (the scripts pass `-Werror=unguarded-availability-new`
+and prefix maps to C, C++, OBJC and OBJCXX; SDL3's own CMake adds `-w`, which silences that flag inside SDL3, so its 21
+Objective-C commands were separately audited with `-w` removed and `-fsyntax-only`: 21/21 exit 0, 0 availability
+diagnostics on this Mac/compiler; the DXC build has no ObjC and no `-w` commands),
 the system libc++ (no C++ runtime is shipped by the SDK), the exported headers and targets (including
 `-fexperimental-library` on `rexbase`), and no dependency outside the system libraries and the SDK itself (`otool -L` on
 every binary; every `@rpath` name must be a library inside the package). The public headers use `std::jthread`,

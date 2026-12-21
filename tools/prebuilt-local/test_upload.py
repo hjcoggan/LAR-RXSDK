@@ -10,9 +10,9 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 UPLOAD = HERE / "upload.ps1"
-COMMIT = "6448589b5c6a93348743ba7c697c2e3843eedcb9"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
 SHORT = COMMIT[:12]
-REPO = "mzzvxm/LAR-RXSDK"
+REPO = "example-owner/fake-sdk"
 TAG = "sdk-" + SHORT
 MANIFEST = "sdk-prebuilt-" + SHORT + ".json"
 PREFIX = f"https://github.com/{REPO}/releases/download/{TAG}/"
@@ -24,6 +24,8 @@ def sha(data):
 
 class UploadTest(unittest.TestCase):
     def setUp(self):
+        if os.name != "nt":
+            self.skipTest("the stub gh.cmd test runs on Windows only")
         self.powershell = shutil.which("powershell") or shutil.which("pwsh")
         if not self.powershell:
             self.skipTest("PowerShell is not available on this host")
@@ -55,13 +57,15 @@ class UploadTest(unittest.TestCase):
         (self.out / (name + ".sha256")).write_text(f"{sha(data)}  {name}\n", encoding="utf-8")
         return {"asset": name, "url": PREFIX + name, "sha256": sha(data), "size": len(data)}
 
-    def win_entry(self, data):
-        entry = self.asset(f"lar-rxsdk-prebuilt-{SHORT}-windows-x86_64-llvm-mingw-20261202.zip", data)
+    def win_entry(self, data, write=True):
+        name = f"lar-rxsdk-prebuilt-{SHORT}-windows-x86_64-llvm-mingw-20261202.zip"
+        entry = self.asset(name, data) if write else {"asset": name, "url": PREFIX + name, "sha256": sha(data), "size": len(data)}
         entry.update({"sdkCommit": COMMIT, "toolchain": "llvm-mingw-20261202"})
         return entry
 
-    def linux_entry(self, data):
-        entry = self.asset(f"lar-rxsdk-prebuilt-{SHORT}-linux-x86_64-linux-kit-6.tar.br", data)
+    def linux_entry(self, data, write=True):
+        name = f"lar-rxsdk-prebuilt-{SHORT}-linux-x86_64-linux-kit-6.tar.br"
+        entry = self.asset(name, data) if write else {"asset": name, "url": PREFIX + name, "sha256": sha(data), "size": len(data)}
         entry.update({"sdkCommit": COMMIT, "toolchain": "linux-kit-6"})
         return entry
 
@@ -80,7 +84,7 @@ class UploadTest(unittest.TestCase):
         path.write_bytes(data)
         return data
 
-    def seed_release(self, live_entries, live_bytes=None):
+    def seed_release(self, live_entries, live_bytes=None, with_manifest=True):
         assets = []
         asset_dir = self.temp / "assets"
         asset_dir.mkdir(exist_ok=True)
@@ -97,8 +101,9 @@ class UploadTest(unittest.TestCase):
             assets.append({"name": name, "size": len(data), "id": len(assets) + 1})
         if live_bytes is None:
             live_bytes = (json.dumps(live_entries, indent=2) + "\n").encode("utf-8")
-        (asset_dir / MANIFEST).write_bytes(live_bytes)
-        assets.append({"name": MANIFEST, "size": len(live_bytes), "id": len(assets) + 1})
+        if with_manifest:
+            (asset_dir / MANIFEST).write_bytes(live_bytes)
+            assets.append({"name": MANIFEST, "size": len(live_bytes), "id": len(assets) + 1})
         release = {"tag_name": TAG, "html_url": f"https://github.com/{REPO}/releases/tag/{TAG}",
                    "prerelease": True, "assets": assets}
         (self.temp / "release.json").write_text(json.dumps(release), encoding="utf-8")
@@ -158,8 +163,8 @@ class UploadTest(unittest.TestCase):
         self.assertEqual([], writes, "validation must happen before anything live is touched")
 
     def test_failed_json_upload_is_recoverable_and_rerun_uploads_only_json(self):
-        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"old windows"),
-                                        "sdkPrebuiltLinux": self.linux_entry(b"old linux")})
+        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"old windows", write=False),
+                                        "sdkPrebuiltLinux": self.linux_entry(b"old linux", write=False)})
         live = json.loads(live_bytes)
         live_win, live_lin = live["sdkPrebuilt"], live["sdkPrebuiltLinux"]
         sdk, dxc = self.mac_entries()
@@ -167,6 +172,8 @@ class UploadTest(unittest.TestCase):
                                       "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
         self.assertNotEqual(merged, live_bytes)
         # The Windows and Linux archives are not in this Mac-only out folder; their live assets cover them.
+        self.assertFalse((self.out / live_win["asset"]).exists())
+        self.assertFalse((self.out / live_lin["asset"]).exists())
         (self.temp / "fail-json-upload.txt").write_text("fail\n", encoding="utf-8")
         first = self.run_upload()
         self.assertNotEqual(0, first.returncode, first.stdout + first.stderr)
@@ -249,6 +256,116 @@ class UploadTest(unittest.TestCase):
         self.assertIn("would drop", done.stdout + done.stderr)
         uploads = [line for line in self.log_lines() if line[:2] in (["release", "upload"], ["release", "delete-asset"])]
         self.assertEqual([], uploads, "an unknown live key stops the upload before anything is written")
+
+    def test_no_json_release_with_unlisted_archives_is_refused(self):
+        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"w", write=False),
+                                        "sdkPrebuiltLinux": self.linux_entry(b"l", write=False)}, with_manifest=False)
+        self.assertTrue(live_bytes)
+        sdk, dxc = self.mac_entries()
+        self.write_manifest({"sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        done = self.run_upload()
+        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertIn("does not list", done.stdout + done.stderr)
+        writes = [line for line in self.log_lines()
+                  if line[:2] in (["release", "upload"], ["release", "delete-asset"], ["release", "create"])]
+        self.assertEqual([], writes, "a release without json may not get a json that drops its archives")
+
+    def test_saved_live_backup_allows_the_json_without_manifest_asset(self):
+        win = self.win_entry(b"w", write=False)
+        lin = self.linux_entry(b"l", write=False)
+        live_entries = {"sdkPrebuilt": win, "sdkPrebuiltLinux": lin}
+        live_bytes = self.seed_release(live_entries, with_manifest=False)
+        live = json.loads(live_bytes)
+        # An extra unlisted asset on the release; the saved live backup matches the local entries.
+        release = json.loads((self.temp / "release.json").read_text(encoding="utf-8"))
+        release["assets"].append({"name": "unrelated.bin", "size": 4, "id": 99})
+        (self.temp / "release.json").write_text(json.dumps(release), encoding="utf-8")
+        (self.temp / "assets" / "unrelated.bin").write_bytes(b"data")
+        (self.out / ("live-" + MANIFEST)).write_bytes(live_bytes)
+        sdk, dxc = self.mac_entries()
+        self.write_manifest({"sdkPrebuilt": live["sdkPrebuilt"], "sdkPrebuiltLinux": live["sdkPrebuiltLinux"],
+                             "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        done = self.run_upload()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertIn(MANIFEST, [a["name"] for a in json.loads((self.temp / "release.json").read_text(encoding="utf-8"))["assets"]])
+
+    def test_failed_archive_upload_in_additive_upload_keeps_live_json(self):
+        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"w", write=False),
+                                        "sdkPrebuiltLinux": self.linux_entry(b"l", write=False)})
+        live = json.loads(live_bytes)
+        sdk, dxc = self.mac_entries()
+        merged = self.write_manifest({"sdkPrebuilt": live["sdkPrebuilt"], "sdkPrebuiltLinux": live["sdkPrebuiltLinux"],
+                                      "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        (self.temp / "fail-archive-upload.txt").write_text("fail\n", encoding="utf-8")
+        done = self.run_upload()
+        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertIn("still in place", done.stdout + done.stderr)
+        self.assertIn("Recovery:", done.stdout + done.stderr)
+        self.assertEqual(live_bytes, (self.temp / "assets" / MANIFEST).read_bytes())
+        self.assertNotEqual(merged, (self.temp / "assets" / MANIFEST).read_bytes())
+        self.assertFalse(any(line[:2] == ["release", "delete-asset"] for line in self.log_lines()))
+
+    def test_failed_archive_upload_in_replacing_upload_prints_recovery(self):
+        old_sdk, old_dxc = self.mac_entries(b"old sdk", b"old dxc")
+        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"w", write=False),
+                                        "sdkPrebuiltLinux": self.linux_entry(b"l", write=False),
+                                        "sdkPrebuiltMac": old_sdk, "sdkPrebuiltMacDxc": old_dxc})
+        live = json.loads(live_bytes)
+        sdk, dxc = self.mac_entries(b"new sdk", b"new dxc")
+        self.write_manifest({"sdkPrebuilt": live["sdkPrebuilt"], "sdkPrebuiltLinux": live["sdkPrebuiltLinux"],
+                             "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        (self.temp / "fail-archive-upload.txt").write_text("fail\n", encoding="utf-8")
+        done = self.run_upload()
+        self.assertNotEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertIn("release has no " + MANIFEST, done.stdout + done.stderr)
+        self.assertIn("Restore the previous json with:", done.stdout + done.stderr)
+        self.assertIn("live-" + MANIFEST, done.stdout + done.stderr)
+        self.assertNotIn(MANIFEST, [a["name"] for a in json.loads((self.temp / "release.json").read_text(encoding="utf-8"))["assets"]])
+        self.assertTrue((self.out / ("live-" + MANIFEST)).exists())
+        calls = [(i, line) for i, line in enumerate(self.log_lines()) if line[:2] in (["release", "delete-asset"], ["release", "upload"])]
+        self.assertTrue(calls[0][1][:2] == ["release", "delete-asset"], "the old json goes before the archive upload")
+
+    def test_successful_replacement_deletes_old_json_before_archives(self):
+        old_sdk, old_dxc = self.mac_entries(b"old sdk", b"old dxc")
+        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"w", write=False),
+                                        "sdkPrebuiltLinux": self.linux_entry(b"l", write=False),
+                                        "sdkPrebuiltMac": old_sdk, "sdkPrebuiltMacDxc": old_dxc})
+        live = json.loads(live_bytes)
+        sdk, dxc = self.mac_entries(b"new sdk", b"new dxc")
+        merged = self.write_manifest({"sdkPrebuilt": live["sdkPrebuilt"], "sdkPrebuiltLinux": live["sdkPrebuiltLinux"],
+                                      "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        done = self.run_upload()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        calls = [line for line in self.log_lines() if line[:2] in (["release", "delete-asset"], ["release", "upload"])]
+        self.assertEqual(["release", "delete-asset"], calls[0][:2], "the old json is deleted first")
+        archive_uploads = [line for line in calls if line[:2] == ["release", "upload"] and any(a != str(self.out / MANIFEST) and a.endswith(".tar.gz") for a in line)]
+        self.assertTrue(archive_uploads, "archives upload after the delete")
+        self.assertEqual(merged, (self.temp / "assets" / MANIFEST).read_bytes())
+
+    def test_no_json_same_size_archives_upload_only_json(self):
+        live_bytes = self.seed_release({"sdkPrebuilt": self.win_entry(b"w", write=False),
+                                        "sdkPrebuiltLinux": self.linux_entry(b"l", write=False)}, with_manifest=False)
+        live = json.loads(live_bytes)
+        # Add the Mac assets on the release at the sizes the local Mac entries name.
+        sdk, dxc = self.mac_entries(b"mac sdk", b"mac dxc")
+        release = json.loads((self.temp / "release.json").read_text(encoding="utf-8"))
+        for entry, data in ((sdk, b"mac sdk"), (dxc, b"mac dxc")):
+            (self.temp / "assets" / entry["asset"]).write_bytes(data)
+            release["assets"].append({"name": entry["asset"], "size": len(data), "id": len(release["assets"]) + 1})
+            entry["size"] = len(data)
+            entry["sha256"] = sha(data)
+        (self.temp / "release.json").write_text(json.dumps(release), encoding="utf-8")
+        merged = self.write_manifest({"sdkPrebuilt": live["sdkPrebuilt"], "sdkPrebuiltLinux": live["sdkPrebuiltLinux"],
+                                      "sdkPrebuiltMac": sdk, "sdkPrebuiltMacDxc": dxc})
+        # Remove every local archive: the entries are already on the release with the same sizes.
+        for entry in (live["sdkPrebuilt"], live["sdkPrebuiltLinux"], sdk, dxc):
+            (self.out / entry["asset"]).unlink(missing_ok=True)
+        before = len(self.log_lines())
+        done = self.run_upload()
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        uploads = [line for line in self.log_lines()[before:] if line[:2] == ["release", "upload"]]
+        self.assertEqual(1, len(uploads), "only the json uploads: " + str(uploads))
+        self.assertEqual(merged, (self.temp / "assets" / MANIFEST).read_bytes())
 
 
 STUB = r'''#!/usr/bin/env python3
@@ -370,7 +487,11 @@ if args[:2] == ["release", "upload"]:
         fail("release not found")
     files = [Path(a) for a in args[3:] if not a.startswith("--")]
     fail_json = state / "fail-json-upload.txt"
+    fail_archive = state / "fail-archive-upload.txt"
     corrupt_json = state / "corrupt-json-upload.txt"
+    for f in files:
+        if not f.name.endswith(".json") and fail_archive.exists():
+            fail("gh: HTTP 500 failed to upload " + f.name)
     for f in files:
         if f.name.endswith(".json") and fail_json.exists():
             rel["assets"] = [a for a in rel.get("assets", []) if a["name"] != f.name]
