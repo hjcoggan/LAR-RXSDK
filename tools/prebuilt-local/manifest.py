@@ -85,8 +85,7 @@ def find_mac_asset(outdir, short, pattern, platform):
              if regex.match(name) and os.path.isfile(os.path.join(outdir, name))]
     if len(found) > 1:
         raise SystemExit(
-            "More than one %s archive for %s in %s: %s. Keep the one to publish."
-            % (platform, short, outdir, ", ".join(found))
+            f"More than one {platform} archive for {short} in {outdir}: {', '.join(found)}. Keep the one to publish."
         )
     return found[0] if found else None
 
