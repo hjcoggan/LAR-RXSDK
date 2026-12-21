@@ -124,7 +124,18 @@ GitHub, and the release's tag is made on it. Use one short `<out folder>` for ev
    `--latest=false`, tag on the commit) if it is missing, uploads the archives and `.sha256` files that are new or
    changed with `--clobber`, then the json last, then reads the release back and compares names and sizes. An upload
    that only adds entries keeps the live json in place while its archives upload; one that replaces an entry the live
-   json names takes the old json away first, so the release reads as unfinished until the new json is uploaded.
+   json names takes the old json away first, so the release reads as unfinished until the new json is uploaded. The
+   live json downloaded at the start is kept as `live-sdk-prebuilt-<12>.json` in `<out folder>`, and the local json is
+   uploaded last; the script prints the exact recovery command (`gh release upload <tag> "<out folder>\sdk-prebuilt-<12>.json" --clobber`)
+   and a rerun with that json uploads only the json when the archives are already on the release.
+
+   To replace a changed Mac package on a live release: download the live Windows and Linux archives and `.sha256`
+   files into a full `<out folder>`, add the new Mac archives and fragments, run `manifest.py <sha> <out folder>`
+   without `--merge-existing` (the json lists every platform and the changed Mac hashes), dry-run, and upload. The
+   upload validates every new file first, takes the old json away just before uploading the changed archives, and
+   uploads the json last; if that last step fails, use the printed `gh release upload <tag> "<out folder>\sdk-prebuilt-<12>.json" --clobber`
+   (the live json from before the run is kept in `live-sdk-prebuilt-<12>.json`). A rerun after the failure uploads just
+   the json because the archives are already on the release.
 
 6. Afterwards delete `<out>\work` (several GB), in WSL `~/prebuilt-sdk-work/<commit>` and on the Mac
    `$WORK_BASE/<commit>` and `$WORK_BASE/dxc-1.9.2609`.
@@ -150,11 +161,15 @@ The WSL VM gets half of the PC's RAM by default; if the Linux build runs out of 
 | Shader compiler (DirectXShaderCompiler v1.9.2609) | about 4 to 5 min |
 | Disk | about 3 GB in `work`, about 25 MB of results |
 
-The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0 (built with `-Werror=unguarded-availability-new`),
+The Mac SDK package compatibility rule: arm64 Mach-O, minimum macOS 26.0 (built with `-Werror=unguarded-availability-new`
+on C, C++, OBJC and OBJCXX),
 the system libc++ (no C++ runtime is shipped by the SDK), the exported headers and targets (including
 `-fexperimental-library` on `rexbase`), and no dependency outside the system libraries and the SDK itself (`otool -L` on
 every binary; every `@rpath` name must be a library inside the package). The public headers use `std::jthread`,
-`std::stop_token`, `std::expected`, `std::format` and `std::ranges`, whose libc++ ABI is outside libc++'s ABI promise;
+`std::stop_token`, `std::expected`, `std::format` and `std::ranges`; on the build Mac (Apple clang 21, libc++ 22.1.6)
+the exported `-fexperimental-library` gates only PSTL, TZDB, syncstream and optional-iterator features, none used by the
+headers, and `std::jthread` compiles without the flag; older libc++ kept some used types behind it and the exported
+flag applies to consumers;
 the launcher therefore takes the prebuilt packages only when the Mac's Apple clang major is the one recorded in the
 bundle (`appleClangMajor`), after checking the Apple clang 17 floor and macOS 26 SDK. Otherwise it builds both here with
 a plain reason. The bundle also records `libcxxVersion`, `macosSdkVersion` and the compiler lines; the architecture,

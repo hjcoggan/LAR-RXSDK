@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # build-macos.sh <commit> <outdir>
+# build-macos.sh --print-configure-arguments <commit> <outdir>
 #
 # Builds the prebuilt macOS (Apple silicon) SDK of one commit locally, with Apple's command line tools.
 # It repeats the launcher's Mac SDK build (MacSdkBuild) step for step: preset mac-arm64, no Vulkan, Tracy off,
@@ -8,6 +9,7 @@
 #
 #   <commit>   the 40-digit hash (or a name the clone knows: a branch as origin/<name> or <name>)
 #   <outdir>   receives lar-rxsdk-prebuilt-<12>-macos-arm64.tar.gz, its .sha256 and fragment-macos.json.
+#   --print-configure-arguments prints the CMake configure arguments (one per line) and exits; used by the tests.
 #
 # Needs on macOS (Apple silicon): bash, git, cmake, ninja, python3, xcrun (Command Line Tools or Xcode), otool, file.
 # Environment (all optional):
@@ -23,13 +25,66 @@ set -euo pipefail
 shopt -s nullglob
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if [ $# -ne 2 ]; then
+PRINT_CONFIG=0
+if [ "${1:-}" = "--print-configure-arguments" ]; then
+  if [ $# -ne 3 ]; then
+    sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+  fi
+  PRINT_CONFIG=1
+  COMMIT_ARG=$2
+  mkdir -p "$3"
+  OUTDIR=$(cd "$3" && pwd)
+elif [ $# -eq 2 ]; then
+  COMMIT_ARG=$1
+  mkdir -p "$2"
+  OUTDIR=$(cd "$2" && pwd)
+else
   sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 fi
-COMMIT_ARG=$1
-mkdir -p "$2"
-OUTDIR=$(cd "$2" && pwd)
+
+ARCH=arm64
+DEPLOYMENT_TARGET=26.0
+REAL_HOME=$HOME
+WORK_BASE=${WORK_BASE:-${REAL_HOME}/prebuilt-sdk-work}
+WORK="${WORK_BASE}/$(printf '%s' "${COMMIT_ARG}" | tr -c 'A-Za-z0-9._-' '_')"
+SRC="${WORK}/src"
+STATE="${WORK}/state"
+TMPROOT="${WORK}/tmp"
+BUILD_HOME="${TMPROOT}/home"
+BUILD="${WORK}/build"
+SDK="${WORK}/install"
+C_FLAGS="-march=armv8-a -Werror=unguarded-availability-new -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
+CXX_FLAGS="${C_FLAGS}"
+CONFIGURE_ARGS=(
+  --preset mac-arm64
+  -B "${BUILD}"
+  -DCMAKE_INSTALL_PREFIX="${SDK}"
+  -DREXGLUE_GPU_VULKAN=OFF
+  -DREXGLUE_ENABLE_TRACY=OFF
+  -DREXGLUE_BUILD_TESTS=OFF
+  -DCMAKE_CONFIGURATION_TYPES=Release
+  -DCMAKE_DEFAULT_BUILD_TYPE=Release
+  -DCMAKE_DEFAULT_CONFIGS=Release
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPLOYMENT_TARGET}"
+  -DCMAKE_OSX_ARCHITECTURES="${ARCH}"
+  -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON
+  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
+  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+  -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local"
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  -DCMAKE_C_FLAGS="${C_FLAGS}"
+  -DCMAKE_CXX_FLAGS="${CXX_FLAGS}"
+  -DCMAKE_OBJC_FLAGS="${C_FLAGS}"
+  -DCMAKE_OBJCXX_FLAGS="${CXX_FLAGS}"
+  -DSDL_HIDAPI_LIBUSB=OFF
+  -DSDL_HIDAPI_LIBUSB_SHARED=OFF
+)
+if [ "${PRINT_CONFIG}" = 1 ]; then
+  printf '%s\n' "${CONFIGURE_ARGS[@]}"
+  exit 0
+fi
 
 [ "$(uname -s)" = "Darwin" ] || { echo "error: build-macos.sh runs on macOS." >&2; exit 1; }
 [ "$(uname -m)" = "arm64" ] || { echo "error: the Mac SDK package is built on Apple silicon (arm64)." >&2; exit 1; }
@@ -37,8 +92,6 @@ OUTDIR=$(cd "$2" && pwd)
 # ---- Pins and texts the launcher reads ----
 SDK_REPO=mzzvxm/LAR-RXSDK
 TOOLCHAIN=macos-arm64
-ARCH=arm64
-DEPLOYMENT_TARGET=26.0
 BUNDLE_WHAT="LAR-RXSDK install built with Apple clang for macOS (arm64)"
 BUNDLE_OPTIONS="REXGLUE_GPU_VULKAN=OFF REXGLUE_ENABLE_TRACY=OFF REXGLUE_BUILD_TESTS=OFF (no Vulkan on macOS), Release"
 REQUIRED_FILES=(
@@ -54,8 +107,6 @@ REQUIRED_FILES=(
 REQUIRED_LIBS=(rexbase rexppc rexkernel rexxam rexxbdm rexapp)
 REQUIRED_MODULES=(rexfilesystem rexapu rexhid rexui rexgpu rexui-sdl3 rexapu-sdl3 rexhid-sdl3 rexgpu-xenos-null)
 
-REAL_HOME=$HOME
-WORK_BASE=${WORK_BASE:-${REAL_HOME}/prebuilt-sdk-work}
 SDK_REPO_URL=${SDK_REPO_URL:-https://github.com/mzzvxm/LAR-RXSDK.git}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
 CLEAN=${CLEAN:-0}
@@ -102,13 +153,6 @@ MACOS_SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version) || die "xcrun could n
 echo "host: $(uname -srm), ${JOBS} jobs"
 echo "compiler: ${CLANG_LINE}"
 
-WORK="${WORK_BASE}/$(printf '%s' "${COMMIT_ARG}" | tr -c 'A-Za-z0-9._-' '_')"
-SRC="${WORK}/src"
-STATE="${WORK}/state"
-TMPROOT="${WORK}/tmp"
-BUILD_HOME="${TMPROOT}/home"
-BUILD="${WORK}/build"
-SDK="${WORK}/install"
 if [ "${CLEAN}" = 1 ]; then rm -rf "${WORK}"; fi
 mkdir -p "${WORK}" "${STATE}" "${TMPROOT}" "${BUILD_HOME}"
 export HOME="${BUILD_HOME}"
@@ -173,32 +217,12 @@ echo "Release tag ${RELEASE_TAG}, asset ${asset}"
 phase "3/8 configure"
 jobs_args=()
 if [ -n "${JOBS}" ]; then jobs_args=(--parallel "${JOBS}"); fi
-C_FLAGS="-march=armv8-a -Werror=unguarded-availability-new -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
-CXX_FLAGS="${C_FLAGS}"
 # The launcher's Mac SDK configure (MacSdkBuild) plus explicit deployment target/architecture, prefix maps and
 # package-registry off. Host libraries are kept out: SDL's HIDAPI libusb is off and /opt/homebrew and /usr/local
-# are ignored; otool -L below refuses any dependency outside the system and the SDK itself.
+# are ignored; OBJC/OBJCXX get the same availability errors and prefix maps; otool -L below refuses any
+# dependency outside the system and the SDK itself.
 cd "${SRC}"
-cmake --preset mac-arm64 \
-  -B "${BUILD}" \
-  -DCMAKE_INSTALL_PREFIX="${SDK}" \
-  -DREXGLUE_GPU_VULKAN=OFF \
-  -DREXGLUE_ENABLE_TRACY=OFF \
-  -DREXGLUE_BUILD_TESTS=OFF \
-  -DCMAKE_CONFIGURATION_TYPES=Release \
-  -DCMAKE_DEFAULT_BUILD_TYPE=Release \
-  -DCMAKE_DEFAULT_CONFIGS=Release \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPLOYMENT_TARGET}" \
-  -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
-  -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON \
-  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
-  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF \
-  -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
-  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  -DCMAKE_C_FLAGS="${C_FLAGS}" \
-  -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" \
-  -DSDL_HIDAPI_LIBUSB=OFF \
-  -DSDL_HIDAPI_LIBUSB_SHARED=OFF
+cmake "${CONFIGURE_ARGS[@]}"
 
 phase "4/8 build"
 cmake --build "${BUILD}" --config Release "${jobs_args[@]}"
@@ -382,12 +406,13 @@ echo "${asset}: ${asset_size} bytes, sha256 ${asset_sha}"
 
 url="https://github.com/${SDK_REPO}/releases/download/${RELEASE_TAG}/${asset}"
 ASSET="${asset}" URL="${url}" SHA256="${asset_sha}" SIZE="${asset_size}" SDK_COMMIT="${SDK_COMMIT}" TOOLCHAIN="${TOOLCHAIN}" \
-ARCH="${ARCH}" TARGET="${DEPLOYMENT_TARGET}" python3 -I -c '
+ARCH="${ARCH}" TARGET="${DEPLOYMENT_TARGET}" CLANG_MAJOR="${CLANG_MAJOR}" python3 -I -c '
 import json, os, sys
 fragment = {"sdkPrebuiltMac": {"asset": os.environ["ASSET"], "url": os.environ["URL"], "sha256": os.environ["SHA256"],
                                "size": int(os.environ["SIZE"]), "sdkCommit": os.environ["SDK_COMMIT"],
                                "toolchain": os.environ["TOOLCHAIN"], "architecture": os.environ["ARCH"],
-                               "macosDeploymentTarget": os.environ["TARGET"]}}
+                               "macosDeploymentTarget": os.environ["TARGET"],
+                               "appleClangMajor": int(os.environ["CLANG_MAJOR"])}}
 json.dump(fragment, sys.stdout, indent=2)
 sys.stdout.write("\n")
 ' > "${OUTDIR}/fragment-macos.json"

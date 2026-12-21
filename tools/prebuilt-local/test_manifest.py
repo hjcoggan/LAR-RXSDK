@@ -149,12 +149,14 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual("macos-arm64", sdk_entry["toolchain"])
             self.assertEqual("arm64", sdk_entry["architecture"])
             self.assertEqual("26.0", sdk_entry["macosDeploymentTarget"])
+            self.assertEqual(21, sdk_entry["appleClangMajor"])
             dxc_entry = result["sdkPrebuiltMacDxc"]
             data = (outdir / dxc_asset).read_bytes()
             self.assertEqual("a" * 40, dxc_entry["dxcCommit"])
             self.assertEqual(sha256_of(data), dxc_entry["sha256"])
             self.assertEqual(len(data), dxc_entry["size"])
             self.assertNotIn("toolchain", dxc_entry)
+            self.assertEqual(21, dxc_entry["appleClangMajor"])
 
     def test_wrong_mac_bundle_or_dxc_json_is_refused(self):
         cases = (
@@ -235,19 +237,35 @@ class ManifestTest(unittest.TestCase):
             self.assertEqual(sdk_asset, merged["sdkPrebuiltMac"]["asset"])
             self.assertEqual(dxc_asset, merged["sdkPrebuiltMacDxc"]["asset"])
 
-    def test_scripts_record_the_compiler_libcxx_and_build_flags(self):
+    def test_configure_arguments_from_both_scripts(self):
+        import shutil
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("bash is not available on this host")
         here = Path(__file__).parent
+        with tempfile.TemporaryDirectory() as temp:
+            for script in ("build-macos.sh", "build-macos-dxc.sh"):
+                with self.subTest(script=script):
+                    done = subprocess.run(
+                        [bash, str(here / script), "--print-configure-arguments", COMMIT, temp],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                    self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+                    args = done.stdout.splitlines()
+                    self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0", args)
+                    self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", args)
+                    for name in ("C", "CXX", "OBJC", "OBJCXX"):
+                        flag = next((a for a in args if a.startswith(f"-DCMAKE_{name}_FLAGS=")), None)
+                        self.assertIsNotNone(flag, f"{script}: no -DCMAKE_{name}_FLAGS")
+                        self.assertIn("-Werror=unguarded-availability-new", flag)
+                        self.assertIn("-ffile-prefix-map=", flag)
+                    if script == "build-macos.sh":
+                        self.assertIn("-DREXGLUE_GPU_VULKAN=OFF", args)
+                        self.assertIn("-DSDL_HIDAPI_LIBUSB=OFF", args)
+                        self.assertIn("-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON", args)
         sdk = (here / "build-macos.sh").read_text(encoding="utf-8")
-        dxc = (here / "build-macos-dxc.sh").read_text(encoding="utf-8")
-        for script in (sdk, dxc):
-            self.assertIn("DEPLOYMENT_TARGET=26.0", script)
-            self.assertIn("-Werror=unguarded-availability-new", script)
-        self.assertIn('BUNDLE_OPTIONS="REXGLUE_GPU_VULKAN=OFF REXGLUE_ENABLE_TRACY=OFF REXGLUE_BUILD_TESTS=OFF (no Vulkan on macOS), Release"', sdk)
-        self.assertIn('"appleClangMajor"', sdk)
-        self.assertIn('"libcxxVersion"', sdk)
-        self.assertIn('"macosSdkVersion"', sdk)
-        self.assertIn('"appleClangMajor"', dxc)
-        self.assertIn('"libcxxVersion"', dxc)
+        self.assertIn(
+            'BUNDLE_OPTIONS="REXGLUE_GPU_VULKAN=OFF REXGLUE_ENABLE_TRACY=OFF REXGLUE_BUILD_TESTS=OFF (no Vulkan on macOS), Release"',
+            sdk)
 
 
 if __name__ == "__main__":

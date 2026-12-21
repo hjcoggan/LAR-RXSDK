@@ -110,7 +110,7 @@ def check_fragment(outdir, key, fragment_name, entry):
     fragment = read_json(fragment_path).get(key)
     if fragment is None:
         raise SystemExit("%s has no %s entry." % (fragment_name, key))
-    for field in ("asset", "sha256", "size", "sdkCommit", "toolchain", "architecture", "macosDeploymentTarget", "dxcCommit"):
+    for field in ("asset", "sha256", "size", "sdkCommit", "toolchain", "architecture", "macosDeploymentTarget", "dxcCommit", "appleClangMajor"):
         if field not in entry:
             continue
         if fragment.get(field) != entry[field]:
@@ -174,6 +174,7 @@ def check_macos_bundle(path, sha, architecture="arm64", deployment_target=DEPLOY
     for field in ("libcxxVersion", "macosSdkVersion"):
         if not isinstance(bundle.get(field), str) or not bundle[field]:
             raise SystemExit(f"{asset} records no {field}.")
+    return bundle["appleClangMajor"]
 
 
 def check_macos_dxc(path, architecture="arm64", deployment_target=DEPLOYMENT_TARGET):
@@ -197,7 +198,7 @@ def check_macos_dxc(path, architecture="arm64", deployment_target=DEPLOYMENT_TAR
     dxc_commit = info.get("dxcCommit")
     if not isinstance(dxc_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", dxc_commit):
         raise SystemExit(f"{asset} names no 40-digit dxcCommit.")
-    return dxc_commit
+    return dxc_commit, info["appleClangMajor"]
 
 
 def format_entry(key, entry):
@@ -306,7 +307,7 @@ def main():
         check_sha_file(path, asset, sha256)
         url = f"{args.server}/{args.repo}/releases/download/{tag}/{asset}"
         if key == "sdkPrebuiltMac":
-            check_macos_bundle(path, sha)
+            apple_major = check_macos_bundle(path, sha)
             entry = {
                 "asset": asset,
                 "url": url,
@@ -316,9 +317,10 @@ def main():
                 "toolchain": "macos-arm64",
                 "architecture": "arm64",
                 "macosDeploymentTarget": DEPLOYMENT_TARGET,
+                "appleClangMajor": apple_major,
             }
         else:
-            dxc_commit = check_macos_dxc(path)
+            dxc_commit, apple_major = check_macos_dxc(path)
             entry = {
                 "asset": asset,
                 "url": url,
@@ -327,6 +329,7 @@ def main():
                 "dxcCommit": dxc_commit,
                 "architecture": "arm64",
                 "macosDeploymentTarget": DEPLOYMENT_TARGET,
+                "appleClangMajor": apple_major,
             }
         check_fragment(outdir, key, fragment_name, entry)
         result[key] = entry

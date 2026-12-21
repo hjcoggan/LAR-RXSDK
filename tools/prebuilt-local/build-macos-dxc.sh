@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # build-macos-dxc.sh <sdkCommit> <outdir>
+# build-macos-dxc.sh --print-configure-arguments <sdkCommit> <outdir>
 #
 # Builds the pinned DirectXShaderCompiler library (libdxcompiler.dylib, v1.9.2609) for macOS arm64 with the
 # same deployment target and options as the launcher's MacDxcBuild, and packs it for the launcher's Mac
@@ -9,32 +10,77 @@
 #   <outdir>     receives lar-rxsdk-mac-dxc-<12>-v1.9.2609.tar.gz, its .sha256 and fragment-macos-dxc.json
 #
 # Environment (all optional): JOBS, WORK_BASE, DXC_REPO_URL, PRIVATE_ROOTS_FILE, CLEAN=1.
+# --print-configure-arguments prints the CMake configure arguments (one per line) and exits; used by the tests.
 
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-if [ $# -ne 2 ]; then
+PRINT_CONFIG=0
+if [ "${1:-}" = "--print-configure-arguments" ]; then
+  if [ $# -ne 3 ]; then
+    sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+  fi
+  PRINT_CONFIG=1
+  SDK_COMMIT_ARG=$(printf '%s' "$2" | tr 'A-F' 'a-f')
+  mkdir -p "$3"
+  OUTDIR=$(cd "$3" && pwd)
+elif [ $# -eq 2 ]; then
+  SDK_COMMIT_ARG=$(printf '%s' "$1" | tr 'A-F' 'a-f')
+  mkdir -p "$2"
+  OUTDIR=$(cd "$2" && pwd)
+else
   sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
   exit 2
 fi
-SDK_COMMIT_ARG=$(printf '%s' "$1" | tr 'A-F' 'a-f')
 [[ "${SDK_COMMIT_ARG}" =~ ^[0-9a-f]{40}$ ]] || { echo "error: <sdkCommit> must be the full 40-digit LAR-RXSDK commit hash." >&2; exit 2; }
-mkdir -p "$2"
-OUTDIR=$(cd "$2" && pwd)
+
+DXC_TAG=1.9.2609
+ARCH=arm64
+DEPLOYMENT_TARGET=26.0
+REAL_HOME=$HOME
+WORK_BASE=${WORK_BASE:-${REAL_HOME}/prebuilt-sdk-work}
+WORK="${WORK_BASE}/dxc-${DXC_TAG}"
+SRC="${WORK}/src"
+STATE="${WORK}/state"
+TMPROOT="${WORK}/tmp"
+BUILD_HOME="${TMPROOT}/home"
+BUILD="${WORK}/build"
+STAGE="${WORK}/package"
+C_FLAGS="-Werror=unguarded-availability-new -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
+CXX_FLAGS="${C_FLAGS}"
+CONFIGURE_ARGS=(
+  -S "${SRC}" -B "${BUILD}" -G Ninja
+  -C "${SRC}/cmake/caches/PredefinedParams.cmake"
+  -DCMAKE_BUILD_TYPE=Release
+  -DLLVM_INCLUDE_TESTS=OFF
+  -DHLSL_INCLUDE_TESTS=OFF
+  -DSPIRV_BUILD_TESTS=OFF
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+  -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPLOYMENT_TARGET}"
+  -DCMAKE_OSX_ARCHITECTURES="${ARCH}"
+  -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON
+  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF
+  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+  -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local"
+  -DCMAKE_C_FLAGS="${C_FLAGS}"
+  -DCMAKE_CXX_FLAGS="${CXX_FLAGS}"
+  -DCMAKE_OBJC_FLAGS="${C_FLAGS}"
+  -DCMAKE_OBJCXX_FLAGS="${CXX_FLAGS}"
+)
+if [ "${PRINT_CONFIG}" = 1 ]; then
+  printf '%s\n' "${CONFIGURE_ARGS[@]}"
+  exit 0
+fi
 
 [ "$(uname -s)" = "Darwin" ] || { echo "error: build-macos-dxc.sh runs on macOS." >&2; exit 1; }
 [ "$(uname -m)" = "arm64" ] || { echo "error: the Mac shader compiler package is built on Apple silicon (arm64)." >&2; exit 1; }
 
 # ---- Pins the launcher reads (MacDxcBuild) ----
 DXC_VERSION=v1.9.2609
-DXC_TAG=1.9.2609
 DXC_COMMIT=01b62ad47db7dee3dd33f90e7339cf9e860b3f93
 SDK_REPO=mzzvxm/LAR-RXSDK
-ARCH=arm64
-DEPLOYMENT_TARGET=26.0
 
-REAL_HOME=$HOME
-WORK_BASE=${WORK_BASE:-${REAL_HOME}/prebuilt-sdk-work}
 DXC_REPO_URL=${DXC_REPO_URL:-https://github.com/microsoft/DirectXShaderCompiler.git}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu)}
 CLEAN=${CLEAN:-0}
@@ -77,13 +123,6 @@ MACOS_SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version) || die "xcrun could n
 echo "host: $(uname -srm), ${JOBS} jobs"
 echo "compiler: ${CLANG_LINE}"
 
-WORK="${WORK_BASE}/dxc-${DXC_TAG}"
-SRC="${WORK}/src"
-STATE="${WORK}/state"
-TMPROOT="${WORK}/tmp"
-BUILD_HOME="${TMPROOT}/home"
-BUILD="${WORK}/build"
-STAGE="${WORK}/package"
 if [ "${CLEAN}" = 1 ]; then rm -rf "${WORK}"; fi
 mkdir -p "${WORK}" "${STATE}" "${TMPROOT}" "${BUILD_HOME}"
 export HOME="${BUILD_HOME}"
@@ -111,25 +150,9 @@ fi
 echo "DXC commit ${DXC_COMMIT}"
 
 phase "3/7 configure"
-C_FLAGS="-Werror=unguarded-availability-new -ffile-prefix-map=${SRC}=/src -ffile-prefix-map=${BUILD}=/build"
-CXX_FLAGS="${C_FLAGS}"
 jobs_args=()
 if [ -n "${JOBS}" ]; then jobs_args=(--parallel "${JOBS}"); fi
-cmake -S "${SRC}" -B "${BUILD}" -G Ninja \
-  -C "${SRC}/cmake/caches/PredefinedParams.cmake" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DLLVM_INCLUDE_TESTS=OFF \
-  -DHLSL_INCLUDE_TESTS=OFF \
-  -DSPIRV_BUILD_TESTS=OFF \
-  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPLOYMENT_TARGET}" \
-  -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
-  -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON \
-  -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
-  -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF \
-  -DCMAKE_IGNORE_PREFIX_PATH="/opt/homebrew;/usr/local" \
-  -DCMAKE_C_FLAGS="${C_FLAGS}" \
-  -DCMAKE_CXX_FLAGS="${CXX_FLAGS}"
+cmake "${CONFIGURE_ARGS[@]}"
 
 phase "4/7 build dxcompiler"
 cmake --build "${BUILD}" --target dxcompiler "${jobs_args[@]}"
@@ -238,11 +261,12 @@ echo "${asset}: ${asset_size} bytes, sha256 ${asset_sha}"
 
 url="https://github.com/${SDK_REPO}/releases/download/${RELEASE_TAG}/${asset}"
 ASSET="${asset}" URL="${url}" SHA256="${asset_sha}" SIZE="${asset_size}" DXC_COMMIT="${DXC_COMMIT}" \
-ARCH="${ARCH}" TARGET="${DEPLOYMENT_TARGET}" python3 -I -c '
+ARCH="${ARCH}" TARGET="${DEPLOYMENT_TARGET}" CLANG_MAJOR="${CLANG_MAJOR}" python3 -I -c '
 import json, os, sys
 fragment = {"sdkPrebuiltMacDxc": {"asset": os.environ["ASSET"], "url": os.environ["URL"], "sha256": os.environ["SHA256"],
                                   "size": int(os.environ["SIZE"]), "dxcCommit": os.environ["DXC_COMMIT"],
-                                  "architecture": os.environ["ARCH"], "macosDeploymentTarget": os.environ["TARGET"]}}
+                                  "architecture": os.environ["ARCH"], "macosDeploymentTarget": os.environ["TARGET"],
+                                  "appleClangMajor": int(os.environ["CLANG_MAJOR"])}}
 json.dump(fragment, sys.stdout, indent=2)
 sys.stdout.write("\n")
 ' > "${OUTDIR}/fragment-macos-dxc.json"
