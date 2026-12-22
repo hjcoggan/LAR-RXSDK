@@ -2001,3 +2001,31 @@ REX_TEST_CASE("XamContentCreateInternal overwrites in place when Backups is a pl
   });
   RemoveAllForce(snapshot);
 }
+
+REX_TEST_CASE("an empty saved game folder is not a saved game", "[xam][content]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&fixture](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+    const std::string profile = manager.ProfileDirName(xuid);
+    const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+    const auto list = [&] {
+      return manager.ListContent(data.device_id, xuid, XContentType::kSavedGame, kTitleId);
+    };
+    fs::create_directories(package);
+
+    CHECK_FALSE(manager.HasContent(xuid, data));
+    CHECK(list().empty());
+
+    // The title creates the save over the folder, and it exists while it is open and still empty.
+    REQUIRE(manager.CreateContent("save", xuid, data));
+    CHECK(manager.HasContent(xuid, data));
+    CHECK(list().size() == 1);
+
+    WriteSave(package, "new save");
+    REQUIRE(manager.CloseContent("save"));
+    CHECK(manager.HasContent(xuid, data));
+    CHECK(list().size() == 1);
+  });
+}
