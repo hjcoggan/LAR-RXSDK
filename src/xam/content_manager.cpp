@@ -29,6 +29,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <rex/filesystem/mount.h>
@@ -1006,10 +1009,107 @@ Result<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ReadContentHeaderFile(
   return data;
 }
 
+namespace {
+bool PlainSaveEntry(const std::filesystem::path& path, bool directory) {
+#if defined(_WIN32)
+  // Cloud placeholders can be reparse points without redirecting the name.
+  WIN32_FIND_DATAW info{};
+  HANDLE search = FindFirstFileW(path.c_str(), &info);
+  if (search == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  FindClose(search);
+  return bool(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == directory &&
+         (!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+          !IsReparseTagNameSurrogate(info.dwReserved0));
+#else
+  std::error_code ec;
+  const auto status = std::filesystem::symlink_status(path, ec);
+  return !ec && (directory ? is_directory(status) : is_regular_file(status));
+#endif
+}
+
+bool FlushCopy(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  const bool flushed = FlushFileBuffers(file);
+  CloseHandle(file);
+#else
+  const int file = open(path.c_str(), O_WRONLY);
+  if (file < 0) {
+    return false;
+  }
+  const bool flushed = fsync(file) == 0;
+  close(file);
+#endif
+  return flushed;
+}
+}  // namespace
+
+bool ContentManager::PrepareOverwriteInPlace(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
+                                             const std::filesystem::path& package) {
+  namespace fs = std::filesystem;
+  const auto refuse = [](std::string_view reason) {
+    ContentLogWarn("content: {}; leaving the save untouched", reason);
+    return false;
+  };
+  if (!PlainSaveEntry(package, true)) {
+    return refuse("saved game folder is redirected or inaccessible");
+  }
+  std::vector<fs::path> files;
+  std::error_code ec;
+  for (fs::directory_iterator it(package, ec), end; !ec && it != end; it.increment(ec)) {
+    if (!PlainSaveEntry(it->path(), false)) {
+      return refuse("saved game contains a redirected or non-file entry");
+    }
+    if (!std::fstream(it->path(), std::ios::in | std::ios::out | std::ios::binary)) {
+      return refuse("saved game file cannot be opened for writing");
+    }
+    files.push_back(it->path());
+  }
+  if (ec || files.empty()) {
+    return refuse("cannot list saved game files");
+  }
+
+  // Only the title's own overwrite may truncate a file. Startup discards unfinished stages.
+  ContentLogInfo("content: another program may be using a save file; saving in place");
+  const auto stage = NewDeletingDirFor(package);
+  if (!stage.empty()) {
+    const rex::ScopeGuard cleanup([&] {
+      RemoveTree(stage);
+      CleanupEmptyTrashDir(stage);
+    });
+    for (const auto& file : files) {
+      const auto copy = stage / file.filename();
+      if (!fs::copy_file(file, copy, ec) || !FlushCopy(copy) ||
+          detail::KeptCopyTestFault("keep:after_stage_file")) {
+        ContentLogWarn("content: could not finish backup; saving without a new copy");
+        return true;
+      }
+    }
+    KeepContentBackup(xuid, data, stage);
+  } else {
+    ContentLogWarn("content: could not stage a backup; saving without a new copy");
+  }
+  return true;
+}
+
 Result<void> ContentManager::CreateContent(const std::string_view root_name, u64 xuid,
                                            const kernel::XCONTENT_AGGREGATE_DATA& data) {
+  return CreateContent(root_name, xuid, data, false);
+}
+
+Result<void> ContentManager::CreateContent(const std::string_view root_name, u64 xuid,
+                                           const kernel::XCONTENT_AGGREGATE_DATA& data,
+                                           bool in_place) {
   const std::filesystem::path package_path = ResolvePackagePath(xuid, data);
   WaitForInstall(package_path);
+  std::vector<DeferredLogEntry> logs;
+  ScopedLogBuffer buffer(logs);
   const auto clear_tracking = [&]() {
     std::lock_guard lock(mutex_);
     std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
@@ -1020,7 +1120,8 @@ Result<void> ContentManager::CreateContent(const std::string_view root_name, u64
     bool root_open = false;
     std::lock_guard lock(mutex_);
     root_open = open_packages_.count(string::StringKeyIgnoreCase(root_name)) != 0;
-    if (root_open) {
+    if (root_open || (in_place && IsContentOpen(data))) {
+      ContentLogWarn("content: package or root already open; leaving the save untouched");
       std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
         return IsSamePackage(kept.package_path, package_path);
       });
@@ -1031,14 +1132,21 @@ Result<void> ContentManager::CreateContent(const std::string_view root_name, u64
   std::error_code ec;
   const bool exists = std::filesystem::exists(package_path, ec);
   if (ec) {
+    ContentLogWarn("content: cannot inspect save folder; leaving the save untouched");
     clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
-  if (exists && !IsAbandonedSave(package_path, data.content_type)) {
+  const bool abandoned_save = exists && !in_place &&
+                              IsAbandonedSave(package_path, data.content_type) &&
+                              PlainSaveEntry(package_path, true);
+  const bool prepared_overwrite =
+      exists && in_place && PrepareOverwriteInPlace(xuid, data, package_path);
+  if (exists && !abandoned_save && !prepared_overwrite) {
     clear_tracking();
-    return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
+    return Err(kernel::XResultError(in_place ? kernel::X_ERROR_ACCESS_DENIED
+                                             : kernel::X_ERROR_ALREADY_EXISTS));
   }
-  if (!exists && (!std::filesystem::create_directories(package_path, ec) || ec)) {
+  if (!exists && (in_place || !std::filesystem::create_directories(package_path, ec) || ec)) {
     clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
@@ -1047,7 +1155,9 @@ Result<void> ContentManager::CreateContent(const std::string_view root_name, u64
 
   {
     std::lock_guard lock(mutex_);
-    if (open_packages_.count(string::StringKeyIgnoreCase(root_name))) {
+    if (open_packages_.count(string::StringKeyIgnoreCase(root_name)) ||
+        (in_place && IsContentOpen(data))) {
+      ContentLogWarn("content: package or root already open; leaving the save untouched");
       std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
         return IsSamePackage(kept.package_path, package_path);
       });
@@ -1151,6 +1261,11 @@ Result<void> ContentManager::SetContentThumbnail(u64 xuid,
 }
 
 Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) {
+  return DeleteContent(xuid, data, nullptr);
+}
+
+Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
+                                           bool* in_place) {
   auto package_path = ResolvePackagePath(xuid, data);
   u64 used_xuid =
       (data.xuid != static_cast<u64>(-1) && data.xuid != 0) ? static_cast<u64>(data.xuid) : xuid;
@@ -1175,7 +1290,7 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
     }
     bool delete_done = false;
     const rex::ScopeGuard clear_failed_follow_up([&] {
-      if (!delete_done && follow_up_delete) {
+      if (!delete_done && follow_up_delete && !(in_place && *in_place)) {
         std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
           return IsSamePackage(kept.package_path, package_path);
         });
@@ -1184,6 +1299,7 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
     install_done_.wait(lock, [&] { return !IsInstalling(package_path); });
 
     if (IsContentOpen(data)) {
+      ContentLogWarn("content: package already open; leaving the save untouched");
       return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
     }
 
@@ -1359,6 +1475,10 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
           CleanupEmptyTrashDir(trash_dir);
           return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
         }
+        if (in_place) {
+          *in_place = true;
+          return Ok();
+        }
         ContentLogWarn(
             "content: could not prepare deleted-save trash for saved game '{}'; "
             "removing it in place",
@@ -1382,6 +1502,11 @@ Result<void> ContentManager::DeleteContent(u64 xuid, const kernel::XCONTENT_AGGR
           save_rename_ec = std::make_error_code(std::errc::operation_not_permitted);
         }
         if (save_rename_ec) {
+          if (follow_up_delete && in_place) {
+            CleanupEmptyTrashDir(trash_dir);
+            *in_place = true;
+            return Ok();
+          }
           ContentLogError("content: could not move saved game '{}' aside; delete refused: {}",
                           rex::string::PathToUTF8(package_path), save_rename_ec.message());
           rollback_copies();
@@ -1501,6 +1626,11 @@ void ContentManager::MigrateGameUserContentPath(const std::filesystem::path& cur
 }
 
 void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) {
+  KeepContentBackup(xuid, data, {});
+}
+
+void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
+                                       const std::filesystem::path& stage) {
   if (data.content_type != kernel::XContentType::kSavedGame) {
     return;
   }
@@ -1531,6 +1661,9 @@ void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGAT
 
     const std::filesystem::path replaced_path = ReplacedBackupPathFor(backup_path);
     const auto track_rewrite = [&](bool package_left) {
+      if (!stage.empty()) {
+        return;  // The failed move already registered this rewrite.
+      }
       std::erase_if(kept_backups_, [&](const KeptBackup& kept) {
         return IsSamePackage(kept.package_path, package_path);
       });
@@ -1625,6 +1758,9 @@ void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGAT
     std::error_code install_ec;
     if (parent_ec) {
       install_ec = parent_ec;
+    } else if (!stage.empty()) {
+      std::filesystem::rename(stage, backup_path, install_ec);
+      installed = !install_ec;
     } else {
       (void)detail::KeptCopyTestFault("keep:before_rename_package");
       if (!detail::KeptCopyTestFault("keep:fail_rename_package")) {
@@ -1636,8 +1772,8 @@ void ContentManager::KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGAT
     }
     if (!installed) {
       ContentLogWarn(
-          "content: saved game '{}' could not be renamed into its kept copy slot '{}': {}; "
-          "keeping no new copy",
+          "content: saved game '{}' could not be installed in its kept copy slot '{}': {}; "
+          "backup attempt failed",
           name, rex::string::PathToUTF8(backup_path), install_ec.message());
       if (old_moved_aside) {
         (void)detail::KeptCopyTestFault("keep:before_restore_old_aside");
@@ -1701,7 +1837,7 @@ void ContentManager::FinishKeptBackup(const std::filesystem::path& package_path)
     kept_backups_.erase(kept);
     CleanupBackupMarker(backup_path);
     if (HasSaveContents(package_path)) {
-      ContentLogInfo("content: saved game '{}' closed; its previous contents are kept as a backup",
+      ContentLogInfo("content: saved game '{}' closed",
                      rex::string::PathToUTF8(package_path.filename()));
     }
   }
