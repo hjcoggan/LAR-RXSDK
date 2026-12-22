@@ -252,6 +252,17 @@ void OnlineClient::EnsureStarted() {
       const i32 receive_buffer = 1 << 20;
       sock.SetOption(SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
     }
+#if REX_PLATFORM_WIN32
+    {
+      // No WSAECONNRESET from an ICMP port unreachable (a restarting relay): it would fail the
+      // next send or receive on this connected socket. Other platforms report no such error here.
+      constexpr DWORD kUdpConnReset = _WSAIOW(IOC_VENDOR, 12);  // SIO_UDP_CONNRESET
+      BOOL off = FALSE;
+      DWORD returned = 0;
+      WSAIoctl(static_cast<SOCKET>(sock.GetHandle()), kUdpConnReset, &off, sizeof(off), nullptr, 0,
+               &returned, nullptr, nullptr);
+    }
+#endif
     sockaddr_in srv{};
     srv.sin_family = AF_INET;
     srv.sin_port = htons(kServerPort);
