@@ -179,7 +179,8 @@ u32 WriteRelaySearchResults(const rex::memory::GuestMembase& membase, kernel::IS
     WriteSessionInfo(r, session_id, virtual_ip, host_port);
 
     // dwOpenPublicSlots
-    memory::store_and_swap<u32>(r + 60, max_players - cur_players);
+    // Both come off the wire: a room fuller than its advertised size must not wrap to billions.
+    memory::store_and_swap<u32>(r + 60, max_players > cur_players ? max_players - cur_players : 0);
     // dwOpenPrivateSlots
     memory::store_and_swap<u32>(r + 64, 0);
     // dwFilledPublicSlots
