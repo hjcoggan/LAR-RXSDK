@@ -1022,7 +1022,7 @@ u32 NetDll_XNetQosRelease_entry([[maybe_unused]] u32 caller, GuestPtrT<XNQOS> qo
 
 u32 NetDll_XNetQosListen_entry([[maybe_unused]] u32 caller, [[maybe_unused]] MappedVoid id,
                                [[maybe_unused]] MappedVoid data, [[maybe_unused]] u32 data_size,
-                               [[maybe_unused]] u32 r7, [[maybe_unused]] u32 flags) {
+                               [[maybe_unused]] u32 r7, u32 flags) {
   if (OnlineClient::Enabled()) {
     auto& client = OnlineClient::Get();
     if (!client.advertise_as_host()) {
@@ -1037,7 +1037,7 @@ u32 NetDll_XNetQosListen_entry([[maybe_unused]] u32 caller, [[maybe_unused]] Map
     // game populates them, capturing only defaults. The session name defaults to the host's
     // gamertag so the lobby list shows who is hosting.
     const std::string session_name = CurrentXAM().GetUserProfile().GetName();
-    client.RegisterHost(0, 0, 4, 1, session_name.empty() ? "MCLA" : session_name.c_str());
+    client.RegisterHost(0, 0, 4, 1, session_name.empty() ? "MCLA" : session_name.c_str(), flags);
     return 0;
   }
   return kernel::X_ERROR_FUNCTION_FAILED;

@@ -41,6 +41,9 @@
 
 #include "rex_test.h"
 
+#include "../kernel/kernel_fixture.h"
+#include "xam/app/xam_apps.h"
+#include "xam/xam_state.h"
 #include "xam/mcla_online.h"
 #include "xam/mcla_online_protocol.h"
 #include "xam/socket_object.h"
@@ -862,6 +865,66 @@ REX_TEST_CASE("Online client: bulk title properties skip reserved ids", "[xam][o
 REX_TEST_CASE("Online client: incremental title properties skip reserved ids",
               "[xam][online][rooms]") {
   CheckReservedIds(true);
+}
+
+REX_TEST_CASE("Online client: leaving a room stops its announcement until the next enable",
+              "[xam][online][rooms]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000002, true);
+  PointAt(relay);
+  auto& client = OnlineClient::Get();
+  const auto listen = [&](uint32_t flags) { client.RegisterHost(0, 0, 4, 1, "Host", flags); };
+  const auto reg = mo::MsgType::kRegister;
+  listen(0x09);
+  REQUIRE(LastSession(relay, reg, 2).is_host == 1);
+  listen(0x10);
+  CHECK(LastSession(relay, reg, 3).is_host == 0);
+  listen(0x04);
+  listen(0x08);
+  listen(0x10);
+  client.Reprobe();
+  CHECK(LastSession(relay, reg, 4).is_host == 0);
+  listen(0x01);
+  CHECK(LastSession(relay, reg, 5).is_host == 1);
+  listen(0x04);
+  client.Reprobe();
+  CHECK(LastSession(relay, reg, 6).is_host == 1);
+  listen(0x02);
+  CHECK(LastSession(relay, reg, 7).is_host == 0);
+  listen(0x09);
+  CHECK(LastSession(relay, reg, 8).is_host == 1);
+  client.set_advertise_as_host(false);
+  listen(0x09);
+  client.Reprobe();
+  CHECK(LastSession(relay, reg, 10).is_host == 0);
+  CHECK(relay.Count(reg) == 10);
+  CHECK(relay.Count(mo::MsgType::kUnregister) == 0);
+}
+
+REX_TEST_CASE("Online client: deleting an older session leaves the new room listed",
+              "[xam][online][rooms]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    ClientScope scope;
+    FakeRelay relay(0x0A000002, true);
+    PointAt(relay);
+    auto& client = OnlineClient::Get();
+    rex::xam::apps::XGIApp app(rex::xam::CurrentTitle(),
+                               rex::xam::CurrentXAM().GetAchievementManager());
+    const auto reg = mo::MsgType::kRegister;
+    client.RegisterHost(0, 0, 4, 1, "Old", 0x09);
+    REQUIRE(LastSession(relay, reg, 2).is_host == 1);
+    client.RegisterHost(0, 0, 4, 1, "Old", 0x10);
+    REQUIRE(LastSession(relay, reg, 3).is_host == 0);
+    client.RegisterHost(0, 0, 4, 1, "New", 0x09);
+    REQUIRE(LastSession(relay, reg, 4).is_host == 1);
+    const u32 args = c.Alloc(16);
+    c.Store32(args, 0x303A7010);
+    for (u32 offset = 4; offset < 16; offset += 4) c.Store32(args + offset, 0);
+    CHECK(app.DispatchMessageSync(0x000B0011, args, 16) == rex::kernel::X_E_SUCCESS);
+    client.Reprobe();
+    CHECK(LastSession(relay, reg, 5).is_host == 1);
+  });
 }
 
 REX_TEST_CASE("Online client: legacy host advertises and delivers", "[xam][online][rooms]") {

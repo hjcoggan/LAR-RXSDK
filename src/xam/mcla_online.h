@@ -107,7 +107,7 @@ class OnlineClient {
 
   // Host advertises a session (from XNetQosListen).
   void RegisterHost(uint32_t gamemode, uint32_t map, uint8_t max_players, uint8_t cur_players,
-                    const char* name);
+                    const char* name, uint32_t listen_flags = 1);
   void Unregister();
 
   // Profile gamertag reported to the server with every register/heartbeat.

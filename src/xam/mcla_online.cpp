@@ -606,9 +606,25 @@ void OnlineClient::OnSocketsShutdown() {
 }
 
 void OnlineClient::RegisterHost(uint32_t gamemode, uint32_t map, uint8_t max_players,
-                                uint8_t cur_players, const char* name) {
+                                uint8_t cur_players, const char* name, uint32_t listen_flags) {
+  constexpr uint32_t kEnable = 0x01, kDisable = 0x02, kRelease = 0x10;
+  if (listen_flags & (kDisable | kRelease)) {
+    // Exit Match releases the listener. Keep the peer connected, but stop listing the room.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (hosting_) {
+      hosting_ = false;
+      SendRegister(false);
+    }
+    return;
+  }
+  if (!(listen_flags & kEnable)) {
+    return;  // Updating data or bandwidth alone cannot open a room.
+  }
   EnsureStarted();
   std::lock_guard<std::mutex> lock(mutex_);
+  if (!advertise_as_host_) {
+    return;
+  }
   hosting_ = true;
   host_gamemode_ = gamemode;
   host_map_ = map;
