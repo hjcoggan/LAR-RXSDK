@@ -32,6 +32,7 @@
 
 #if REX_PLATFORM_WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -175,6 +176,24 @@ class FakeRelay {
 
   bool SendRaw(const void* data, size_t len) { return SendToClient(data, len); }
 
+  // While muted the relay still records what arrives but answers no register and pings nobody.
+  void Mute(bool muted) { muted_.store(muted); }
+
+  // Like the real relay it pings its client every 2 s once the client has written, so a client
+  // that treats a quiet relay as gone does not act on a test that waits several seconds.
+  void PingEvery(std::chrono::milliseconds every) { ping_every_ms_.store(static_cast<int>(every.count())); }
+
+  // The max_players field of the last register or heartbeat-sized message of this type, 0 if none.
+  uint8_t LastMaxPlayers(mo::MsgType type) {
+    const auto found = Messages(type);
+    if (found.empty() || found.back().bytes.size() < sizeof(mo::RegisterMsg)) {
+      return 0;
+    }
+    mo::RegisterMsg msg;
+    std::memcpy(&msg, found.back().bytes.data(), sizeof(msg));
+    return msg.session.max_players;
+  }
+
  private:
   bool SendToClient(const void* data, size_t len) {
     sockaddr_in target{};
@@ -196,11 +215,18 @@ class FakeRelay {
     uint8_t buf[2048];
     const rex::platform::SocketWait wait{sock_.GetHandle(), event_.get(),
                                          rex::platform::SocketReady::kRead};
+    auto last_ping = std::chrono::steady_clock::now();
     while (run_.load()) {
       const rex::platform::WaitResult result =
           rex::platform::WaitSockets({&wait, 1}, false, std::chrono::milliseconds(50));
       if (!run_.load()) {
         break;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      const int every = ping_every_ms_.load();
+      if (every > 0 && !muted_.load() && now - last_ping >= std::chrono::milliseconds(every)) {
+        last_ping = now;
+        SendPing(1);
       }
       if (result != rex::platform::WaitResult::kSuccess) {
         continue;
@@ -244,7 +270,7 @@ class FakeRelay {
       received_.push_back({header.type, session_id, std::vector<uint8_t>(buf, buf + n)});
     }
     const auto type = static_cast<mo::MsgType>(header.type);
-    if (answers_ && type == mo::MsgType::kRegister) {
+    if (answers_ && !muted_.load() && type == mo::MsgType::kRegister) {
       mo::RegisterMsg ack{};
       ack.hdr.magic = mo::kMagic;
       ack.hdr.version = mo::kProtocolVersion;
@@ -290,6 +316,8 @@ class FakeRelay {
   i32 client_addr_len_ = 0;
   bool have_client_ = false;
   std::atomic<size_t> pongs_{0};
+  std::atomic<bool> muted_{false};
+  std::atomic<int> ping_every_ms_{2000};
 };
 
 template <typename Predicate>
@@ -314,6 +342,7 @@ struct ClientScope {
     server_before = GetOnlineSettings().server.Get();
   }
   ~ClientScope() {
+    rex::xam::SetHostResolver(nullptr);
     OnlineClient::Get().OnSocketsShutdown();
     OnlineClient::Get().Shutdown();
     OnlineClient::Get().SetSessionProps({});
@@ -327,6 +356,22 @@ struct ClientScope {
 
 void PointAt(const FakeRelay& relay) {
   REQUIRE(GetOnlineSettings().server.Set(relay.Address()));
+}
+
+// A name lookup the tests control: "slow.invalid" takes 1.5 s and fails, a dotted quad is parsed.
+std::atomic<int> g_lookups{0};
+bool TestResolver(const char* host, uint32_t* out) {
+  ++g_lookups;
+  if (std::string(host) == "slow.invalid") {
+    std::this_thread::sleep_for(1500ms);
+    return false;
+  }
+  in_addr a{};
+  if (inet_pton(AF_INET, host, &a) != 1) {
+    return false;
+  }
+  *out = a.s_addr;
+  return true;
 }
 
 struct TitleCapture {
@@ -1004,4 +1049,112 @@ REX_TEST_CASE("Online client: pending allows room title messages", "[xam][online
   std::lock_guard<std::mutex> lock(capture.mutex);
   CHECK(capture.messages.front().type == 58);
   CHECK(capture.messages.front().body == std::vector<uint8_t>{'x'});
+}
+
+REX_TEST_CASE("Online client: MaxPlayers up to 31 is advertised as it is, 32 is refused",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  auto& client = OnlineClient::Get();
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  client.UpdateSessionProp(0x1000000F, 31);
+  client.RegisterHost(0, 0, 4, 1, "host");
+  REQUIRE(WaitFor([&] { return relay.LastMaxPlayers(mo::MsgType::kRegister) == 31; }));
+
+  // Past what the engine allows the placeholder stays, not the 32 the property asked for.
+  client.UpdateSessionProp(0x1000000F, 32);
+  client.RegisterHost(0, 0, 4, 1, "host");
+  REQUIRE(WaitFor([&] { return relay.LastMaxPlayers(mo::MsgType::kRegister) == 4; }));
+  client.SetSessionProps({});
+}
+
+REX_TEST_CASE("Online client: a quiet relay is asked again with the same session and virtual ip",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay relay(0x0A000001, true);
+  auto& client = OnlineClient::Get();
+  PointAt(relay);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+  const uint64_t session = client.session_id();
+  REQUIRE(relay.Count(mo::MsgType::kRegister) == 1);
+
+  // A relay that keeps pinging is not asked again.
+  std::this_thread::sleep_for(2600ms);
+  CHECK(relay.Count(mo::MsgType::kRegister) == 1);
+  CHECK(relay.Pongs() >= 1);
+
+  // It goes quiet (restart, a new NAT port, a sleep): a register follows without waiting for the
+  // 5 s heartbeat, and then more of them only slowly.
+  relay.Mute(true);
+  REQUIRE(WaitFor([&] { return relay.Count(mo::MsgType::kRegister) >= 2; }, 5500ms));
+  CHECK(relay.LastSession(mo::MsgType::kRegister) == session);
+  std::this_thread::sleep_for(3000ms);
+  CHECK(relay.Count(mo::MsgType::kRegister) <= 5);
+
+  // It comes back: the client keeps its identity and the asking stops.
+  relay.Mute(false);
+  const size_t pongs = relay.Pongs();
+  REQUIRE(WaitFor([&] { return relay.Pongs() > pongs; }, 4000ms));
+  CHECK(client.virtual_ip() == 0x0A000001);
+  CHECK(client.session_id() == session);
+  CHECK(client.server_online());
+  std::this_thread::sleep_for(200ms);
+  const size_t registers = relay.Count(mo::MsgType::kRegister);
+  std::this_thread::sleep_for(1500ms);
+  CHECK(relay.Count(mo::MsgType::kRegister) == registers);
+}
+
+REX_TEST_CASE("Online client: a slow lookup blocks no send and a failed one does not go to loopback",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay a(0x0A000001, true);
+  FakeRelay b(0x0A000002, true);  // what a loopback fall back would reach
+  auto& client = OnlineClient::Get();
+  PointAt(a);
+  client.EnsureStarted();
+  REQUIRE(WaitFor([&] { return client.server_online(); }));
+
+  rex::xam::SetHostResolver(TestResolver);
+  g_lookups = 0;
+  REQUIRE(GetOnlineSettings().server.Set("slow.invalid:" + b.Address().substr(10)));
+  std::thread asker([&] { client.EnsureStarted(); });
+  WaitFor([&] { return g_lookups.load() == 1; }, 1000ms);
+  std::this_thread::sleep_for(100ms);  // the lookup is now under way
+
+  const uint8_t data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const auto start = std::chrono::steady_clock::now();
+  client.SendRelay(0, 1000, data, sizeof(data));
+  (void)client.virtual_ip();
+  const auto took = std::chrono::steady_clock::now() - start;
+  CHECK(took < 300ms);
+  asker.join();
+
+  // The lookup failed: the client stays with the server it had, nothing reached the other one.
+  CHECK(b.Count(mo::MsgType::kRegister) == 0);
+  CHECK(a.Count(mo::MsgType::kUnregister) == 0);
+  CHECK(client.virtual_ip() == 0x0A000001);
+  CHECK(client.server_online());
+
+  // And asking again at once does not look up again.
+  client.EnsureStarted();
+  CHECK(g_lookups.load() == 1);
+}
+
+REX_TEST_CASE("Online client: a server name that does not resolve is not replaced by loopback",
+              "[xam][online]") {
+  ClientScope scope;
+  FakeRelay b(0x0A000002, true);
+  auto& client = OnlineClient::Get();
+  rex::xam::SetHostResolver(TestResolver);
+  g_lookups = 0;
+  REQUIRE(GetOnlineSettings().server.Set("slow.invalid:" + b.Address().substr(10)));
+  client.EnsureStarted();
+  std::this_thread::sleep_for(200ms);
+  CHECK(g_lookups.load() == 1);
+  CHECK(b.Count(mo::MsgType::kRegister) == 0);
+  CHECK(b.Count(mo::MsgType::kQuery) == 0);
 }
