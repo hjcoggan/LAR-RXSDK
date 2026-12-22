@@ -843,6 +843,9 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
     if (!child.is_directory(ec)) {
       continue;
     }
+    if (IsAbandonedSave(child.path(), content_type)) {
+      continue;
+    }
     const std::filesystem::path name = child.path().filename();
     if (!IsContentEnabled(title_id, content_type, rex::string::PathToUTF8(name))) {
       continue;
