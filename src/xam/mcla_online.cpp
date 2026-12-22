@@ -5,6 +5,7 @@
 
 #include <rex/platform.h>
 #include <rex/platform/socket.h>
+#include <rex/platform/thread.h>
 #include <rex/xam/title_channel.h>
 
 #include "xam/categories.h"
@@ -610,6 +611,9 @@ void OnlineClient::SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* da
 }
 
 void OnlineClient::RecvLoop() {
+  // The thread only copies a datagram and sets an event: a high priority cannot starve anything,
+  // and under a loaded CPU it keeps the delivery tail from reaching tens of milliseconds.
+  rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kHighest);
   uint8_t buf[sizeof(RelayMsg) + kMaxInner + 64];
   while (run_.load()) {
     rex::platform::SocketHandle handle = rex::platform::kInvalidSocket;
