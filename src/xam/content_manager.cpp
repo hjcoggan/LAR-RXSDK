@@ -897,6 +897,24 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
   return package;
 }
 
+bool ContentManager::IsAbandonedSave(const std::filesystem::path& package_path,
+                                     rex::kernel::XContentType content_type) {
+  std::error_code ec;
+  if (content_type != rex::kernel::XContentType::kSavedGame ||
+      !std::filesystem::is_directory(package_path, ec) ||
+      !std::filesystem::is_empty(package_path, ec) || ec) {
+    return false;
+  }
+  // A package that was just created is empty until the title writes to it.
+  std::lock_guard lock(mutex_);
+  return std::ranges::none_of(open_packages_, [&](const auto& open) {
+    const auto& data = open.second->GetPackageContentData();
+    return data.content_type == content_type &&
+           rex::string::utf8_equal_case(data.GetFileName(),
+                                        rex::string::PathToUTF8(package_path.filename()));
+  });
+}
+
 bool ContentManager::HasContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) {
   WaitForInstall(ResolvePackagePath(xuid, data));
   const u32 title_id =
@@ -912,7 +930,7 @@ bool ContentManager::HasContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA&
                 ec.message());
     return false;
   }
-  return found;
+  return found && !IsAbandonedSave(path, data.content_type);
 }
 
 Result<void> ContentManager::WriteContentHeaderFile(u64 xuid, kernel::XCONTENT_AGGREGATE_DATA data,
@@ -1013,11 +1031,11 @@ Result<void> ContentManager::CreateContent(const std::string_view root_name, u64
     clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
-  if (exists) {
+  if (exists && !IsAbandonedSave(package_path, data.content_type)) {
     clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ALREADY_EXISTS));
   }
-  if (!std::filesystem::create_directories(package_path, ec) || ec) {
+  if (!exists && (!std::filesystem::create_directories(package_path, ec) || ec)) {
     clear_tracking();
     return Err(kernel::XResultError(kernel::X_ERROR_ACCESS_DENIED));
   }
