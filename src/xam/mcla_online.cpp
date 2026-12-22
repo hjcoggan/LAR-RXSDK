@@ -246,6 +246,12 @@ void OnlineClient::EnsureStarted() {
       REXXAM_ERROR("[mcla-online] control socket() failed: {}", rex::platform::GetSocketError());
       return;
     }
+    // A big receive buffer: the default (64 KB on Windows) holds about half a second of a full
+    // room, and a stalled receive thread would lose datagrams in the kernel.
+    {
+      const i32 receive_buffer = 1 << 20;
+      sock.SetOption(SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
+    }
     sockaddr_in srv{};
     srv.sin_family = AF_INET;
     srv.sin_port = htons(kServerPort);
