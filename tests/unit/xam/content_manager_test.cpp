@@ -33,10 +33,16 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "rex_test.h"
 
+#include <rex/filesystem/file_system.h>
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/types/content.h>
 #include <rex/xam/content_manager.h>
@@ -245,6 +251,9 @@ class HeldOpenFile {
     (void)path;
 #endif
   }
+#if defined(_WIN32)
+  HANDLE Get() const { return handle_; }
+#endif
   ~HeldOpenFile() { Close(); }
   HeldOpenFile(const HeldOpenFile&) = delete;
   HeldOpenFile& operator=(const HeldOpenFile&) = delete;
@@ -1005,6 +1014,224 @@ REX_TEST_CASE("a forced restore failure at every step still restores on the next
       CHECK_FALSE(fs::exists(ReplacedMarkerOf(slot)));
     });
     RemoveAllForce(snapshot);
+  }
+}
+
+static auto Overwrite(Caller& c, std::string_view path) {
+  using namespace rex::filesystem;
+  return c.GetRuntime().GetFileSystem().Open(
+      path, {.disposition = Disposition::kOverwriteIf, .access = Access::kWriteAccess});
+}
+
+REX_TEST_CASE("CREATE_ALWAYS with a reader inside the save package", "[xam][content][reader]") {
+  enum Reader { kSave, kReadOnly, kThumbnail, kNoBackup, kBlocked };
+  for (const auto mode : {kSave, kReadOnly, kThumbnail, kNoBackup, kBlocked}) {
+    KernelFixture fixture([mode](const fs::path& root) {
+      const auto backup = BackupPath(root, LegacyProfileDir(), kSavedGameDir, kSaveName);
+      WriteSaveFiles(PackagePath(root, LegacyProfileDir(), kSavedGameDir, kSaveName),
+                     {{kSaveName, "old save"}, {"__thumbnail.png", "old image"}});
+      if (mode == kNoBackup || mode == kBlocked) {
+        std::ofstream(backup.parent_path().parent_path()) << "blocked";
+      } else {
+        WriteSave(backup, "older");
+      }
+    });
+    fixture.RunOnGuestThread([&](Caller& c) {
+      auto& manager = c.GetRuntime().GetContentManager();
+      const auto profile = manager.ProfileDirName(c.GetRuntime().GetUserProfile().GetXUID());
+      const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+      const auto backup = BackupPath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+      const auto file = package / (mode == kThumbnail ? "__thumbnail.png" : "mc4.sav");
+      bool refused = false;
+      {
+#if defined(_WIN32)
+        refused = mode == kReadOnly || mode == kBlocked;
+        const DWORD share = refused ? FILE_SHARE_READ
+                                    : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const auto reader = CreateFileW(file.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        REQUIRE(reader != INVALID_HANDLE_VALUE);
+        const rex::ScopeGuard close([&] { CloseHandle(reader); });
+#else
+        std::ifstream reader(file);
+        REQUIRE(reader);
+        // POSIX readers allow rename. Also exercise filesystems that refuse both moves.
+        TestHookGuard hook([mode](std::string_view event) {
+          return mode != kReadOnly && (event == "keep:fail_rename_package" ||
+                                       event == "delete:fail_rename_save");
+        });
+#endif
+        const auto result = CreateAlways(c);
+        if (refused) {
+          CHECK(result == rex::kernel::X_ERROR_ACCESS_DENIED);
+          if (mode == kReadOnly) {
+            CHECK(ReadSave(backup) == "older");
+          }
+          CHECK(ReadSave(package) == "old save");
+          CHECK(ReadFileContents(package, "__thumbnail.png") == "old image");
+        } else {
+          CHECK(result == 0);
+          if (result != 0) {
+            return;
+          }
+          CHECK(manager.HasUnclosedBackups());
+          if (mode != kReadOnly) {
+            CHECK(ReadSave(package) == "old save");
+            CHECK(ReadFileContents(package, "__thumbnail.png") == "old image");
+          }
+          auto opened = Overwrite(c, "save:\\mc4.sav");
+          REQUIRE(opened);
+          const std::array<rex::u8, 6> bytes{'s', 'e', 'c', 'o', 'n', 'd'};
+          REQUIRE(opened->file->Write(bytes, 0).value() == bytes.size());
+          opened->file.reset();
+          CHECK(ReadSave(package) == "second");
+          REQUIRE(manager.CloseContent("save"));
+          if (mode != kNoBackup && mode != kBlocked) {
+            CHECK(ReadSave(backup) == "old save");
+            CHECK(ReadFileContents(backup, "__thumbnail.png") == "old image");
+          }
+        }
+        CHECK_FALSE(manager.HasUnclosedBackups());
+      }
+      if (mode == kNoBackup || mode == kBlocked) {
+        REQUIRE(fs::remove(backup.parent_path().parent_path()));
+      }
+      bool renamed = false;
+      TestHookGuard hook([&](std::string_view event) {
+        renamed |= event == "keep:after_rename_package";
+        return false;
+      });
+      REQUIRE(CreateAlways(c) == 0);
+      CHECK(renamed);
+      WriteSave(package, "third");
+      REQUIRE(manager.CloseContent("save"));
+      CHECK(ReadSave(backup) == (refused ? "old save" : "second"));
+      CHECK(ReadSave(package) == "third");
+    });
+  }
+}
+
+#if defined(_WIN32)
+static void MakeJunction(const fs::path& link, const fs::path& target) {
+  fs::create_directory(link);
+  const auto dir = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  REQUIRE(dir != INVALID_HANDLE_VALUE);
+  const rex::ScopeGuard close([&] { CloseHandle(dir); });
+  const auto name = L"\\??\\" + target.wstring();
+  struct {
+    DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+    WORD size, reserved, offset, length, print_offset, print_length;
+    wchar_t path[4096];
+  } data{};
+  REQUIRE(name.size() + 2 < std::size(data.path));
+  std::copy(name.begin(), name.end(), data.path);
+  data.length = static_cast<WORD>(name.size() * sizeof(wchar_t));
+  data.print_offset = data.length + 2;
+  data.size = data.length + 12;
+  DWORD returned;
+  REQUIRE(DeviceIoControl(dir, FSCTL_SET_REPARSE_POINT, &data, data.size + 8, nullptr, 0, &returned,
+                          nullptr));
+}
+#endif
+
+REX_TEST_CASE("a held package stays whole until the title overwrites a file", "[xam][content]") {
+  enum Case { kMapped, kRedirected, kOpen, kInterrupted, kDirectory, kDenied, kInstallFailed };
+  for (auto mode :
+       {kMapped, kRedirected, kOpen, kInterrupted, kDirectory, kDenied, kInstallFailed}) {
+    const auto snapshot = SnapshotPath();
+    std::string profile;
+    {
+      KernelFixture fixture([](const fs::path& root) {
+        WriteSaveFiles(PackagePath(root, LegacyProfileDir(), kSavedGameDir, kSaveName),
+                       {{"a.sav", "first"}, {"b.sav", "second"}});
+        WriteSave(BackupPath(root, LegacyProfileDir(), kSavedGameDir, kSaveName), "older");
+      });
+      fixture.RunOnGuestThread([&](Caller& c) {
+        auto& manager = c.GetRuntime().GetContentManager();
+        const auto xuid = c.GetRuntime().GetUserProfile().GetXUID();
+        profile = manager.ProfileDirName(xuid);
+        const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+        const auto backup = BackupPath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+        const auto data = MakeData(XContentType::kSavedGame, kSaveName, xuid);
+        const auto target = fixture.GetRoot() / "target";
+        if (mode == kRedirected) {
+          fs::rename(package, target);
+#if defined(_WIN32)
+          MakeJunction(package, target);
+#else
+          fs::create_directory_symlink(target, package);
+#endif
+        } else if (mode == kOpen) {
+          REQUIRE(manager.OpenContent("other", xuid, data));
+        } else if (mode == kDirectory) {
+          fs::create_directory(package / "nested");
+        }
+        const auto second = package / "b.sav";
+        if (mode == kDenied) {
+#if defined(_WIN32)
+          SetReadOnly(second);
+#else
+          fs::permissions(second, fs::perms::owner_read);
+#endif
+        }
+        const rex::ScopeGuard writable([&] { if (mode == kDenied) SetWritable(second); });
+#if defined(_WIN32)
+        HeldOpenFile reader(second);
+        auto mapping = CreateFileMappingW(reader.Get(), nullptr, PAGE_READONLY, 0, 0, nullptr);
+        REQUIRE(mapping);
+        auto view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(mapping);
+        REQUIRE(view);
+        const rex::ScopeGuard release([&] { UnmapViewOfFile(view); });
+#else
+        const int fd = open(second.c_str(), O_RDONLY);
+        REQUIRE(fd >= 0);
+        auto view = mmap(nullptr, 6, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        REQUIRE(view != MAP_FAILED);
+        const rex::ScopeGuard release([&] { munmap(view, 6); });
+#endif
+        TestHookGuard hook([&](std::string_view event) {
+          if (event == "keep:after_stage_file" && mode == kInterrupted) {
+            CopyContents(fixture.GetRoot(), snapshot);
+            return true;
+          }
+          return event == "keep:fail_rename_package" || event == "delete:fail_rename_save" ||
+                 (mode == kInstallFailed && event == "keep:fail_create_slot_folder");
+        });
+        const auto result = CreateAlways(c);
+        const bool allowed = mode == kMapped || mode == kInterrupted || mode == kInstallFailed;
+        CHECK((result == 0) == allowed);
+        CHECK(manager.HasUnclosedBackups() == allowed);
+        if (mode == kMapped) {
+          CHECK(ReadPair(backup) == std::make_pair(std::string("first"), std::string("second")));
+#if defined(_WIN32)
+          CHECK_FALSE(Overwrite(c, "save:\\b.sav"));
+#endif
+        } else {
+          CHECK(ReadSave(backup) == "older");
+        }
+        CHECK(ReadPair(mode == kRedirected ? target : package) ==
+              std::make_pair(std::string("first"), std::string("second")));
+        if (result == 0)
+          REQUIRE(manager.CloseContent("save"));
+        if (mode == kOpen)
+          REQUIRE(manager.CloseContent("other"));
+        CHECK_FALSE(manager.HasUnclosedBackups());
+        if (mode == kRedirected)
+          fs::remove(package);
+      });
+    }
+    if (mode == kInterrupted) {
+      REQUIRE(fs::exists(snapshot));
+      KernelFixture next([&](const fs::path& root) { CopyContents(snapshot, root); });
+      const auto package = PackagePath(next.GetRoot(), profile, kSavedGameDir, kSaveName);
+      CHECK(ReadPair(package) == std::make_pair(std::string("first"), std::string("second")));
+      CHECK(ReadSave(BackupPath(next.GetRoot(), profile, kSavedGameDir, kSaveName)) == "older");
+      CHECK_FALSE(fs::exists(TrashRootPath(next.GetRoot(), profile)));
+      RemoveAllForce(snapshot);
+    }
   }
 }
 
@@ -2027,5 +2254,71 @@ REX_TEST_CASE("an empty saved game folder is not a saved game", "[xam][content]"
     REQUIRE(manager.CloseContent("save"));
     CHECK(manager.HasContent(xuid, data));
     CHECK(list().size() == 1);
+  });
+}
+
+REX_TEST_CASE("an open directory handle does not prevent reuse of an empty save",
+              "[xam][content]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const auto xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    const auto package =
+        PackagePath(fixture.GetRoot(), manager.ProfileDirName(xuid), kSavedGameDir, kSaveName);
+    fs::create_directories(package);
+#if defined(_WIN32)
+    HeldOpenFolder held(package);
+#else
+    const int fd = open(package.c_str(), O_RDONLY | O_DIRECTORY);
+    REQUIRE(fd >= 0);
+    const rex::ScopeGuard release([&] { close(fd); });
+#endif
+    REQUIRE(CreateAlways(c) == 0);
+    WriteSave(package, "new save");
+    REQUIRE(manager.CloseContent("save"));
+    CHECK(ReadSave(package) == "new save");
+  });
+}
+
+REX_TEST_CASE("overwriting an empty save leaves its good backup alone", "[xam][content]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const auto profile = manager.ProfileDirName(c.GetRuntime().GetUserProfile().GetXUID());
+    const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+    const auto backup = BackupPath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+    fs::create_directories(package);
+    WriteSave(backup, "previous");
+    REQUIRE(CreateAlways(c) == 0);
+    CHECK(ReadSave(backup) == "previous");
+    WriteSave(package, "current");
+    REQUIRE(manager.CloseContent("save"));
+    CHECK(ReadSave(package) == "current");
+    CHECK(ReadSave(backup) == "previous");
+  });
+}
+
+REX_TEST_CASE("a package opened during staging blocks the prepared overwrite", "[xam][content]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const auto xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    const auto profile = manager.ProfileDirName(xuid);
+    const auto package = PackagePath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+    const auto backup = BackupPath(fixture.GetRoot(), profile, kSavedGameDir, kSaveName);
+    WriteSave(package, "current");
+    WriteSave(backup, "previous");
+    TestHookGuard hook([&](std::string_view event) {
+      if (event == "keep:after_stage_file") {
+        REQUIRE(manager.OpenContent("other", xuid,
+                                    MakeData(XContentType::kSavedGame, kSaveName, xuid)));
+      }
+      return event == "keep:fail_rename_package" || event == "delete:fail_rename_save";
+    });
+    CHECK(CreateAlways(c) != 0);
+    REQUIRE(manager.CloseContent("other"));
+    CHECK_FALSE(manager.HasUnclosedBackups());
+    CHECK(ReadSave(package) == "current");
+    CHECK(ReadSave(backup) == "previous");
   });
 }
