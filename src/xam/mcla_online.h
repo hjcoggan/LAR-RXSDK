@@ -63,6 +63,11 @@ class OnlineSettings final : public SettingOwner {
   OnlineSettings() : SettingOwner("mcla_online") {}
 };
 
+// Resolves a server name to an IPv4 address in network byte order; false when it cannot. The
+// default is getaddrinfo. Tests replace it to make a lookup slow or fail; nullptr restores it.
+using HostResolver = bool (*)(const char* host, uint32_t* ipv4_network_order);
+void SetHostResolver(HostResolver resolver);
+
 // The settings of the process. Valid for the whole life of the module.
 OnlineSettings& GetOnlineSettings();
 
@@ -193,6 +198,8 @@ class OnlineClient {
   std::atomic<uint32_t> last_rx_ms_{0};
   uint32_t next_requiet_ms_ = 0;
   uint32_t requiet_gap_ms_ = 0;
+  uint32_t failed_lookup_ms_ = 0;  // when a name lookup last failed
+  std::string failed_lookup_endpoint_;  // what it was for; empty = no failed lookup
   uint64_t session_id_ = 0;
   uint32_t virtual_ip_ = 0;
   uint16_t game_port_ = 0;

@@ -105,8 +105,29 @@ constexpr uint32_t kQuietMs = 3500;
 constexpr uint32_t kQuietJitterMs = 500;
 constexpr uint32_t kQuietFirstGapMs = 1000;
 constexpr uint32_t kQuietMaxGapMs = 5000;  // the heartbeat period: no faster than normal once backed off
+// How long a failed name lookup is left alone before the next ask tries again.
+constexpr uint32_t kLookupRetryMs = 5000;
+
+std::atomic<HostResolver> g_resolver{nullptr};
+
+bool DefaultResolve(const char* host, uint32_t* out) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_DGRAM;
+  addrinfo* res = nullptr;
+  if (getaddrinfo(host, nullptr, &hints, &res) != 0 || !res) {
+    return false;
+  }
+  *out = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
+  freeaddrinfo(res);
+  return true;
+}
 
 }  // namespace
+
+void SetHostResolver(HostResolver resolver) {
+  g_resolver.store(resolver);
+}
 
 void SetTitleMessageHandler(TitleMessageHandler handler, void* context) {
   std::lock_guard<std::mutex> lock(g_title_mutex);
@@ -223,6 +244,50 @@ void OnlineClient::EnsureStarted() {
         return;
       }
       restart = true;
+    }
+    // A lookup that just failed is not repeated on every ask: each one would hold up the caller.
+    if (failed_lookup_endpoint_ == endpoint &&
+        NowMs() - failed_lookup_ms_ < kLookupRetryMs) {
+      return;
+    }
+  }
+
+  // Resolve the configured server with no lock held: a slow lookup must not stop the title's sends
+  // and receives. Accepts "host" or "host:port" (an IP or hostname; e.g. a playit.gg tunnel
+  // "xxxx.ply.gg:2721"). Default 127.0.0.1 and port kServerPort (31000) for localhost play.
+  EnsureWinsock();
+  std::string host = GetOnlineSettings().server.Get();
+  const int cfg_port = GetOnlineSettings().port.Get();
+  uint16_t port = (cfg_port > 0 && cfg_port < 65536) ? static_cast<uint16_t>(cfg_port)
+                                                     : static_cast<uint16_t>(kServerPort);
+  if (auto colon = host.rfind(':'); colon != std::string::npos) {
+    const int p = std::atoi(host.c_str() + colon + 1);
+    if (p > 0 && p < 65536) {
+      port = static_cast<uint16_t>(p);
+    }
+    host = host.substr(0, colon);
+  }
+  uint32_t server_addr = htonl(INADDR_LOOPBACK);  // an empty name means this machine
+  if (!host.empty()) {
+    HostResolver resolve = g_resolver.load();
+    if (!resolve) {
+      resolve = DefaultResolve;
+    }
+    if (!resolve(host.c_str(), &server_addr)) {
+      // No silent fall back to loopback: that would register with whatever listens here.
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        failed_lookup_ms_ = NowMs();
+        failed_lookup_endpoint_ = endpoint;
+      }
+      REXXAM_ERROR("[mcla-online] could not resolve server '{}'; not connecting", host);
+      return;
+    }
+  }
+
+  if (restart) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
       if (server_online_) {
         RegisterMsg bye{};
         FillHeader(bye.hdr, MsgType::kUnregister);
@@ -230,8 +295,6 @@ void OnlineClient::EnsureStarted() {
         SendRaw(&bye, sizeof(bye));
       }
     }
-  }
-  if (restart) {
     ShutdownLocked();  // joins the threads, which take mutex_
     REXXAM_INFO("[mcla-online] restarting the client");
   }
@@ -239,6 +302,8 @@ void OnlineClient::EnsureStarted() {
     std::lock_guard<std::mutex> lock(mutex_);
     endpoint_ = endpoint;
     deferred_endpoint_.clear();
+    failed_lookup_ms_ = 0;
+    failed_lookup_endpoint_.clear();
     last_rx_ms_.store(NowMs());
     next_requiet_ms_ = 0;
     requiet_gap_ms_ = 0;
@@ -252,7 +317,6 @@ void OnlineClient::EnsureStarted() {
     fallback_socket_ = nullptr;
     sessions_.clear();
     sessions_ready_ = false;
-    EnsureWinsock();
     rex::platform::Socket sock = rex::platform::Socket::Create(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (!sock.IsValid()) {
       REXXAM_ERROR("[mcla-online] control socket() failed: {}", rex::platform::GetSocketError());
@@ -277,39 +341,9 @@ void OnlineClient::EnsureStarted() {
 #endif
     sockaddr_in srv{};
     srv.sin_family = AF_INET;
-    srv.sin_port = htons(kServerPort);
-    srv.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    // Resolve the configured server. Accepts "host" or "host:port" (an IP or
-    // hostname; e.g. a playit.gg tunnel "xxxx.ply.gg:2721"). Default 127.0.0.1
-    // and port kServerPort (31000) for localhost play.
-    {
-      std::string host = GetOnlineSettings().server.Get();
-      int cfg_port = GetOnlineSettings().port.Get();
-      uint16_t port = (cfg_port > 0 && cfg_port < 65536) ? static_cast<uint16_t>(cfg_port)
-                                                         : static_cast<uint16_t>(kServerPort);
-      auto colon = host.rfind(':');
-      if (colon != std::string::npos) {
-        int p = std::atoi(host.c_str() + colon + 1);
-        if (p > 0 && p < 65536) {
-          port = static_cast<uint16_t>(p);
-        }
-        host = host.substr(0, colon);
-      }
-      srv.sin_port = htons(port);
-      if (!host.empty()) {
-        addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_DGRAM;
-        addrinfo* res = nullptr;
-        if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
-          srv.sin_addr = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr;
-          freeaddrinfo(res);
-        } else {
-          REXXAM_ERROR("[mcla-online] could not resolve server '{}', using loopback", host);
-        }
-      }
-      REXXAM_INFO("[mcla-online] server {}:{}", host, port);
-    }
+    srv.sin_port = htons(port);
+    srv.sin_addr.s_addr = server_addr;
+    REXXAM_INFO("[mcla-online] server {}:{}", host, port);
     if (sock.Connect(reinterpret_cast<sockaddr*>(&srv), sizeof(srv)) != 0) {
       REXXAM_ERROR("[mcla-online] control connect() failed: {}", rex::platform::GetSocketError());
       return;
@@ -349,6 +383,7 @@ void OnlineClient::Shutdown() {
   std::lock_guard<std::mutex> start_lock(start_mutex_);
   ShutdownLocked();
   std::lock_guard<std::mutex> lock(mutex_);
+  failed_lookup_endpoint_.clear();
   online_version_.reset();
   room_intent_ = RoomIntent::kClear;
   dropped_deliveries_ = 0;
