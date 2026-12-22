@@ -593,10 +593,8 @@ void OnlineClient::SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* da
   if (len > kMaxInner) {
     len = kMaxInner;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!control_sock_.IsValid()) {
-    return;
-  }
+  // The packet is built before the lock, which then covers only the send: Shutdown resets the
+  // socket under the same lock.
   uint8_t buf[sizeof(RelayMsg) + kMaxInner];
   RelayMsg msg{};
   FillHeader(msg.hdr, MsgType::kRelay);
@@ -606,6 +604,10 @@ void OnlineClient::SendRelay(uint32_t dest_vip, uint16_t port, const uint8_t* da
   std::memcpy(buf, &msg, sizeof(msg));
   if (len) {
     std::memcpy(buf + sizeof(RelayMsg), data, len);
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!control_sock_.IsValid()) {
+    return;
   }
   SendRaw(buf, static_cast<int>(sizeof(RelayMsg) + len));
 }
