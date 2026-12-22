@@ -381,12 +381,12 @@ void OnlineClient::FillSession(SessionInfo& s, bool is_host) const {
   s.map = host_map_;
   s.max_players = host_max_;
   // Prefer the real MaxPlayers the game chose (session property 0x1000000F,
-  // 2..16) over the placeholder, so the relay/lobby advertise the true session
+  // 2..31, the engine's limit) over the placeholder, so the relay/lobby advertise the true session
   // size instead of a fixed 4 (which capped joins and caused "no free slot").
   for (uint16_t i = 0; i < prop_count_; ++i) {
     if (props_[i].id == 0x1000000F) {
       uint32_t v = props_[i].value;
-      if (v >= 2 && v <= 16) {
+      if (v >= 2 && v <= 31) {
         s.max_players = static_cast<uint8_t>(v);
       }
       break;
