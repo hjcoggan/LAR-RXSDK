@@ -14,6 +14,7 @@
 #include <rex/xam/user_profile.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -96,6 +97,14 @@ uint64_t MakeSessionId() {
   }
   return id;
 }
+
+// A relay that went quiet. It pings every peer every 2 s, so this long without any datagram means
+// it, or the path to it, is gone (a restart, a new NAT port, a sleep). The client then registers
+// again, which is how the relay learns the new address.
+constexpr uint32_t kQuietMs = 3500;
+constexpr uint32_t kQuietJitterMs = 500;
+constexpr uint32_t kQuietFirstGapMs = 1000;
+constexpr uint32_t kQuietMaxGapMs = 5000;  // the heartbeat period: no faster than normal once backed off
 
 }  // namespace
 
@@ -230,6 +239,9 @@ void OnlineClient::EnsureStarted() {
     std::lock_guard<std::mutex> lock(mutex_);
     endpoint_ = endpoint;
     deferred_endpoint_.clear();
+    last_rx_ms_.store(NowMs());
+    next_requiet_ms_ = 0;
+    requiet_gap_ms_ = 0;
     gave_up_ms_ = 0;
     virtual_ip_ = 0;
     game_port_ = 0;
@@ -681,6 +693,7 @@ void OnlineClient::RecvLoop() {
       if (header.magic != kMagic || header.version != kProtocolVersion) {
         continue;
       }
+      last_rx_ms_.store(NowMs());
       switch (static_cast<MsgType>(header.type)) {
         case MsgType::kRegisterAck: {
           if (received >= static_cast<i32>(sizeof(RegisterMsg))) {
@@ -776,19 +789,45 @@ void OnlineClient::RecvLoop() {
 }
 
 void OnlineClient::HeartbeatLoop() {
+  std::minstd_rand rng(static_cast<uint32_t>(std::random_device{}()) ^ NowMs());
+  auto jitter = [&rng](uint32_t max_ms) {
+    return max_ms ? static_cast<uint32_t>(rng() % (max_ms + 1)) : 0u;
+  };
+  int ticks = 0;
   while (run_.load()) {
-    for (int i = 0; i < 50 && run_.load(); ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));  // ~5s
-    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     if (!run_.load()) {
       break;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (control_sock_.IsValid()) {
+    if (!control_sock_.IsValid()) {
+      continue;
+    }
+    const uint32_t now = NowMs();
+    if (++ticks >= 50) {  // ~5s
+      ticks = 0;
       RegisterMsg msg{};
       FillHeader(msg.hdr, MsgType::kHeartbeat);
       FillSession(msg.session, hosting_);
       SendRaw(&msg, sizeof(msg));
+    }
+    // The relay pings every peer every 2 s. While it has answered before and now says nothing,
+    // register again instead of waiting for the next heartbeat, so it learns the address it sees
+    // now. Same session, same virtual ip, no socket touched. The first one is jittered so the
+    // clients of a restarted relay do not all register in the same instant, then it backs off to
+    // the heartbeat period. Any datagram from the relay ends it.
+    if (server_online_ && now - last_rx_ms_.load() > kQuietMs) {
+      if (next_requiet_ms_ == 0) {
+        requiet_gap_ms_ = kQuietFirstGapMs;
+        next_requiet_ms_ = (now + jitter(kQuietJitterMs)) | 1;
+      }
+      if (static_cast<int32_t>(now - next_requiet_ms_) >= 0) {
+        SendRegister(hosting_);
+        requiet_gap_ms_ = std::min(requiet_gap_ms_ * 2, kQuietMaxGapMs);
+        next_requiet_ms_ = (now + requiet_gap_ms_ + jitter(requiet_gap_ms_ / 4)) | 1;
+      }
+    } else {
+      next_requiet_ms_ = 0;
     }
   }
 }

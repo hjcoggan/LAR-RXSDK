@@ -187,6 +187,12 @@ class OnlineClient {
   bool server_online_ = false;
   uint32_t startup_time_ms_ = 0;
   uint32_t gave_up_ms_ = 0;  // when a caller stopped waiting for a server that never answered
+  // Relay silence. last_rx_ms_ is the time of the last valid datagram from the relay (the relay
+  // pings every peer every 2 s). The heartbeat thread owns the next two: while the relay that
+  // answered before is quiet it registers again, jittered and backing off.
+  std::atomic<uint32_t> last_rx_ms_{0};
+  uint32_t next_requiet_ms_ = 0;
+  uint32_t requiet_gap_ms_ = 0;
   uint64_t session_id_ = 0;
   uint32_t virtual_ip_ = 0;
   uint16_t game_port_ = 0;
