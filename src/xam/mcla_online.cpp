@@ -646,14 +646,9 @@ void OnlineClient::RecvLoop() {
       continue;
     }
     while (run_.load()) {
-      i32 received;
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!control_sock_.IsValid()) {
-          return;
-        }
-        received = control_sock_.Recv(buf, static_cast<i32>(sizeof(buf)), 0);
-      }
+      // No lock: control_sock_ is only reset by ShutdownLocked after this thread was joined, and a
+      // lock held across the syscall would hold up every send.
+      const i32 received = control_sock_.Recv(buf, static_cast<i32>(sizeof(buf)), 0);
       if (received < 0) {
         // A would-block ends the drain; any other socket error is consumed here
         // and the wait below blocks for the next wake instead of spinning.
