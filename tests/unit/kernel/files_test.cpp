@@ -744,6 +744,8 @@ REX_TEST_CASE("files: content is found under folders whose names differ in case"
     constexpr u64 kXUID = 0xABCDEF0123456789;
     const auto title_dir = fixture.GetRoot() / "abcdef0123456789" / "abcdef01";
     std::filesystem::create_directories(title_dir / "00000001" / "ReXSave");
+    // An empty saved game folder holds no save.
+    std::ofstream(title_dir / "00000001" / "ReXSave" / "save.bin").put('x');
     std::filesystem::create_directories(title_dir / "headers" / "00000001");
 
     rex::kernel::XCONTENT_AGGREGATE_DATA data{};

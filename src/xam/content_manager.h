@@ -196,6 +196,13 @@ class ContentManager final : public rex::xam::IContentManager {
 
   std::unique_ptr<ContentPackage> DetachPackage(const std::string_view root_name);
 
+  /**
+   * An empty saved game folder that no title has open: it holds no save, and a title that is told
+   * it exists reports it as damaged.
+   */
+  bool IsAbandonedSave(const std::filesystem::path& package_path,
+                       rex::kernel::XContentType content_type);
+
   /** Completes the kept copy of a package the title closed; the copy stays as its backup. */
   void FinishKeptBackup(const std::filesystem::path& package_path);
 
