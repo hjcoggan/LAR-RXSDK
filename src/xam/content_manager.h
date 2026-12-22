@@ -103,6 +103,10 @@ class ContentManager final : public rex::xam::IContentManager {
   bool HasContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data) override;
   [[nodiscard]] Result<void> CreateContent(std::string_view root_name, u64 xuid,
                                            const kernel::XCONTENT_AGGREGATE_DATA& data) override;
+  Result<void> CreateContent(std::string_view root_name, u64 xuid,
+                             const kernel::XCONTENT_AGGREGATE_DATA& data, bool in_place);
+  Result<void> DeleteContent(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
+                             bool* in_place);
   [[nodiscard]] Result<u32> OpenContent(std::string_view root_name, u64 xuid,
                                         const kernel::XCONTENT_AGGREGATE_DATA& data) override;
   [[nodiscard]] Result<void> CloseContent(std::string_view root_name) override;
@@ -202,6 +206,11 @@ class ContentManager final : public rex::xam::IContentManager {
    */
   bool IsAbandonedSave(const std::filesystem::path& package_path,
                        rex::kernel::XContentType content_type);
+
+  bool PrepareOverwriteInPlace(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
+                               const std::filesystem::path& package);
+  void KeepContentBackup(u64 xuid, const kernel::XCONTENT_AGGREGATE_DATA& data,
+                         const std::filesystem::path& stage);
 
   /** Completes the kept copy of a package the title closed; the copy stays as its backup. */
   void FinishKeptBackup(const std::filesystem::path& package_path);

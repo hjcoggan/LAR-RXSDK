@@ -155,6 +155,7 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
               disposition_ptr,
               license_mask_ptr](u32& extended_error, u32& length) -> kernel::X_RESULT {
     kernel::X_RESULT result = kernel::X_ERROR_INVALID_PARAMETER;
+    bool in_place = false;
     DispositionState disposition = DispositionState::kUnknown;
     switch (flags & 0xF) {
       // CREATE_NEW
@@ -175,7 +176,7 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
         // crash while it is being written does not take the old save with it.
         content_manager->KeepContentBackup(xuid, content_data);
         if (content_manager->HasContent(xuid, content_data) &&
-            !content_manager->DeleteContent(xuid, content_data)) {
+            !content_manager->DeleteContent(xuid, content_data, &in_place)) {
           result = kernel::X_ERROR_ACCESS_DENIED;
           break;
         }
@@ -221,7 +222,8 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
 
     u32 content_license = 0;
     if (disposition == DispositionState::kCreate) {
-      result = kernel::ToXResult(content_manager->CreateContent(root_name, xuid, content_data));
+      result = kernel::ToXResult(
+          content_manager->CreateContent(root_name, xuid, content_data, in_place));
       if (result == kernel::X_ERROR_SUCCESS) {
         if (auto written = content_manager->WriteContentHeaderFile(xuid, content_data); !written) {
           REXXAM_WARN("XamContentCreate: header file of {} not written, {}", root_name,
@@ -231,9 +233,12 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
             REXXAM_WARN("XamContentCreate: {} did not close, {}", root_name,
                         closed.error().message);
           }
-          if (auto deleted = content_manager->DeleteContent(xuid, content_data); !deleted) {
-            REXXAM_WARN("XamContentCreate: {} was not removed, {}", root_name,
-                        deleted.error().message);
+          // A failed header write must not delete a package we reused.
+          if (!in_place) {
+            if (auto deleted = content_manager->DeleteContent(xuid, content_data); !deleted) {
+              REXXAM_WARN("XamContentCreate: {} was not removed, {}", root_name,
+                          deleted.error().message);
+            }
           }
         }
       }
