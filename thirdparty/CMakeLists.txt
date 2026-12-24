@@ -441,6 +441,11 @@ configure_file(
   "${FFMPEG_OVERLAY_SRC_DIR}/bsf_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec/bsf_list.c"
   COPYONLY
 )
+# Switches the MP3 decoder on where FFmpeg configures it off; see the header.
+configure_file(
+  "${FFMPEG_OVERLAY_SRC_DIR}/config.h" "${FFMPEG_OVERLAY_BUILD_DIR}/config.h"
+  COPYONLY
+)
 
 # Common defines for both libraries
 set(FFMPEG_COMMON_DEFINES HAVE_AV_CONFIG_H _USE_MATH_DEFINES # For M_PI/etc
@@ -686,6 +691,9 @@ if (IS_ARM64)
 endif ()
 
 target_include_directories(libavcodec BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
+# The overlay config.h shadows a header that build trees have already compiled against, which the
+# build does not notice by itself. The definition changes the compile commands, so they run again.
+target_compile_definitions(libavcodec PRIVATE REX_FFMPEG_OVERLAY_CONFIG)
 
 target_include_directories(
   libavcodec
