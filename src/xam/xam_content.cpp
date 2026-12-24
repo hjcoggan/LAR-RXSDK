@@ -80,12 +80,23 @@ u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id,
   u64 xuid = CurrentXAM().GetUserProfile().GetXUID();
 
   StaticItemList items(items_per_enumerate, sizeof(kernel::XCONTENT_DATA));
+  std::string listed;
+  const auto note = [&listed](const kernel::XCONTENT_AGGREGATE_DATA& content, bool shared) {
+    // Only the title's own two names are written out: any other folder name is the player's text.
+    const std::string name = content.GetFileName();
+    listed += listed.empty() ? ": " : ", ";
+    listed += name == "mc4.sav" || name == "PHOTO_ALBUM" ? name : std::string("another");
+    if (shared) {
+      listed += " (shared)";
+    }
+  };
 
   if (!device_info || device_info->device_id == rex::xam::DummyDeviceID::kHDD) {
     auto contents = CurrentXAM().GetContentManager().ListContent(
         std::to_underlying(rex::xam::DummyDeviceID::kHDD), xuid,
         static_cast<rex::kernel::XContentType>(content_type));
     for (const auto& content_data : contents) {
+      note(content_data, false);
       auto item = items.Append<kernel::XCONTENT_DATA>();
       *item = content_data;
     }
@@ -95,6 +106,7 @@ u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id,
           std::to_underlying(rex::xam::DummyDeviceID::kHDD), 0,
           static_cast<rex::kernel::XContentType>(content_type));
       for (const auto& content_data : common_datas) {
+        note(content_data, true);
         auto item = items.Append<kernel::XCONTENT_DATA>();
         *item = content_data;
       }
@@ -107,8 +119,8 @@ u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id,
   // whether it was listed at all. No names or paths.
   if (static_cast<rex::kernel::XContentType>(content_type) ==
       rex::kernel::XContentType::kSavedGame) {
-    REXXAM_INFO("content: {} saved game(s) listed for user {}", items.GetItemCount(),
-                static_cast<u32>(user_index));
+    REXXAM_INFO("content: {} saved game(s) listed for user {}{}", items.GetItemCount(),
+                static_cast<u32>(user_index), listed);
   } else {
     REXXAM_DEBUG("XamContentCreateEnumerator: added {} items to enumerator", items.GetItemCount());
   }

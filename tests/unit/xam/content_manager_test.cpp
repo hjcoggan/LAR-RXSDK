@@ -795,6 +795,35 @@ REX_TEST_CASE("many saves keep one copy each and no extra kept files on disk", "
   });
 }
 
+REX_TEST_CASE("a saved game is listed by its folder when its header names another file",
+              "[xam][content]") {
+  KernelFixture fixture([](const fs::path& root) {
+    WriteSave(PackagePath(root, LegacyProfileDir(), kSavedGameDir, kSaveName), "v1");
+  });
+  fixture.RunOnGuestThread([&fixture](Caller& c) {
+    auto& manager = c.GetRuntime().GetContentManager();
+    const rex::u64 xuid = c.GetRuntime().GetUserProfile().GetXUID();
+    REQUIRE(manager.WriteContentHeaderFile(xuid,
+                                           MakeData(XContentType::kSavedGame, kSaveName, xuid)));
+    const fs::path header = fixture.GetRoot() /
+                            rex::string::to_path(manager.ProfileDirName(xuid)) / kTitleDir /
+                            "Headers" / kSavedGameDir /
+                            rex::string::to_path(std::string(kSaveName) + ".header");
+    {
+      std::fstream file(header, std::ios::binary | std::ios::in | std::ios::out);
+      REQUIRE(file);
+      XCONTENT_AGGREGATE_DATA data{};
+      REQUIRE(file.read(reinterpret_cast<char*>(&data), sizeof(data)));
+      data.SetFileName("other.sav");
+      file.seekp(0);
+      REQUIRE(file.write(reinterpret_cast<const char*>(&data), sizeof(data)));
+    }
+    const auto listed = manager.ListContent(1, xuid, XContentType::kSavedGame, kTitleId);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed[0].GetFileName() == kSaveName);
+  });
+}
+
 REX_TEST_CASE("a failed header write on a rewrite deletes only the empty package",
               "[xam][content]") {
   const fs::path snapshot = SnapshotPath();

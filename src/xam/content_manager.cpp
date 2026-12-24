@@ -857,6 +857,14 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
     kernel::XCONTENT_AGGREGATE_DATA content_data{};
     if (auto header =
             ReadContentHeaderFile(rex::string::PathToUTF8(name), xuid, title_id, content_type)) {
+      // A title finds its save by the listed file name, and opening it goes to the folder of that
+      // name. A header that names another file (copied with a save from elsewhere, or damaged)
+      // would hide the save that is in the folder, so the folder's name wins.
+      if (content_type == rex::kernel::XContentType::kSavedGame &&
+          !rex::string::utf8_equal_case(header->GetFileName(), rex::string::PathToUTF8(name))) {
+        REXSYS_WARN("content: a saved game's header names another file; listed by its folder");
+        header->SetFileName(rex::string::PathToUTF8(name));
+      }
       result.emplace_back(*header);
     } else {
       content_data.device_id = device_id;
