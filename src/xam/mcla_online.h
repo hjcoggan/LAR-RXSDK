@@ -63,11 +63,6 @@ class OnlineSettings final : public SettingOwner {
   OnlineSettings() : SettingOwner("mcla_online") {}
 };
 
-// Resolves a server name to an IPv4 address in network byte order; false when it cannot. The
-// default is getaddrinfo. Tests replace it to make a lookup slow or fail; nullptr restores it.
-using HostResolver = bool (*)(const char* host, uint32_t* ipv4_network_order);
-void SetHostResolver(HostResolver resolver);
-
 // The settings of the process. Valid for the whole life of the module.
 OnlineSettings& GetOnlineSettings();
 

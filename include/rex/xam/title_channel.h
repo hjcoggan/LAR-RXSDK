@@ -51,4 +51,11 @@ REX_XAM_API void SetOnlineVersion(std::optional<uint32_t> version);
 REX_XAM_API void SetRoomIntent(RoomIntent intent);
 REX_XAM_API RoomGateStatus GetRoomGateStatus();
 
+// Resolves the server's name to an IPv4 address in network byte order; false when
+// it cannot, and the client asks again later. The default is getaddrinfo. The
+// client calls it on whichever thread made it connect, so a title that must not
+// wait for a lookup sets its own. nullptr restores the default.
+using HostResolver = bool (*)(const char* host, uint32_t* ipv4_network_order);
+REX_XAM_API void SetHostResolver(HostResolver resolver);
+
 }  // namespace rex::xam
