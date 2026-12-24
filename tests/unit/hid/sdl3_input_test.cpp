@@ -16,6 +16,7 @@
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
+#include <SDL3/SDL_init.h>
 #include <SDL3/SDL_joystick.h>
 
 #include <rex/driver.h>
@@ -327,4 +328,27 @@ REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad whose removed event was lost is closed
   CHECK(Pads(*driver, context).empty());
   driver->Shutdown();
   context.RunPosted();
+}
+
+// Someone else started the gamepad layer (a file dialog, a launcher screen), so SDL posts nothing
+// for the pad that is already there.
+REX_TEST_CASE_METHOD(Fixture, "sdl3 a pad there before the driver with the layer up is found",
+                     "[hid][sdl3]") {
+  REQUIRE(SDL_InitSubSystem(SDL_INIT_GAMEPAD));
+  const SDL_JoystickID early = AttachPad("early pad");
+  REQUIRE(early != 0);
+  SDL_PumpEvents();
+  SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+
+  auto driver = Create();
+  REQUIRE(driver);
+  TrackingContext context;
+  REQUIRE(driver->Initialize(context).has_value());
+  CHECK(Pads(*driver, context).size() == 1);
+
+  SDL_DetachVirtualJoystick(early);
+  CHECK(Pads(*driver, context).empty());
+  driver->Shutdown();
+  context.RunPosted();
+  SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }

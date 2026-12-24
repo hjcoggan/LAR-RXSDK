@@ -586,7 +586,12 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           return;
         }
         state->gamepad_up = true;
-        // Pads that were there already, in case someone else had started the gamepad layer.
+        // Pads that were there already, in case someone else had started the gamepad layer. No
+        // event comes for those, so the retries for a failed open are armed here as well.
+        {
+          std::lock_guard<std::mutex> guard(state->mutex);
+          state->open_retries = kOpenRetries;
+        }
         state->reconcile_due = true;
         ++state->revision;
 
