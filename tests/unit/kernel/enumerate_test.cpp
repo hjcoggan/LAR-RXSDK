@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <string>
 #include <vector>
 
 #include <rex/kernel/title_runtime.h>
@@ -23,9 +24,11 @@
 #include <rex/kernel/object/object.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/object/object_table.h>
+#include <rex/xam/achievement_manager.h>
 
 #include "kernel_fixture.h"
 #include "kernel/title_state.h"
+#include "xam/xam_state.h"
 
 using rex::test::Caller;
 using rex::test::KernelFixture;
@@ -287,5 +290,123 @@ REX_TEST_CASE("enumerate: a stats enumerator rejects arguments outside the docum
     const u32 wide = PutStatsSpecs(c, {{0x10, 65}});
     CHECK(c.XAM("XamUserCreateStatsEnumerator", {0, 1, 1, 10, 1, wide, size_ptr, handle_ptr}) ==
           kInvalid);
+  });
+}
+
+namespace {
+
+constexpr u32 kAchievementEntrySize = 36;
+constexpr u32 kAchievementTextRoom = 464;
+
+// A guest UTF-16 string, up to its terminator. It must lie inside [begin, end).
+std::u16string GuestText(Caller& c, u32 address, u32 begin, u32 end) {
+  std::u16string text;
+  REQUIRE(address >= begin);
+  for (;; address += 2) {
+    REQUIRE(address + 2 <= end);
+    const auto unit = static_cast<char16_t>(c.Load32(address) >> 16);
+    if (!unit) {
+      return text;
+    }
+    text.push_back(unit);
+  }
+}
+
+// Longer than the room of one entry in every field; the pairs would be cut in half by a cut at an
+// odd character.
+rex::Achievement LongAchievement(u32 id) {
+  std::string pairs;
+  for (int i = 0; i < 150; ++i) {
+    pairs += "\xF0\x9F\x8F\x81";  // one character, two UTF-16 units
+  }
+  rex::Achievement info;
+  info.id = id;
+  info.label = "Label " + std::to_string(id);
+  info.description = "d" + pairs;
+  info.unachieved_description = "u" + pairs;
+  return info;
+}
+
+// Every high surrogate is followed by its low one.
+bool WholeCharacters(const std::u16string& text) {
+  for (size_t i = 0; i < text.size(); ++i) {
+    if (text[i] >= 0xD800 && text[i] <= 0xDBFF) {
+      if (i + 1 == text.size() || text[i + 1] < 0xDC00 || text[i + 1] > 0xDFFF) {
+        return false;
+      }
+      ++i;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+REX_TEST_CASE("enumerate: achievement texts that do not fit are cut, one entry a read",
+              "[kernel][enumerate][achievements]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    rex::xam::CurrentXAM().GetAchievementManager().ReplaceAchievements(
+        {LongAchievement(1), LongAchievement(2), LongAchievement(3), LongAchievement(4)});
+    const u32 size_ptr = c.Alloc(4);
+    const u32 handle_ptr = c.Alloc(4);
+    REQUIRE(c.XAM("XamUserCreateAchievementEnumerator",
+                  {0, 0, 0, 0xFFFFFFFF, 0, 1, size_ptr, handle_ptr}) == 0);
+    const u32 size = c.Load32(size_ptr);
+    REQUIRE(size == kAchievementEntrySize + kAchievementTextRoom);
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 buffer = c.Alloc(size);
+    const u32 items_ptr = c.Alloc(4);
+    for (u32 id = 1; id <= 4; ++id) {
+      REQUIRE(c.XAM("XamEnumerate", {handle, 0, buffer, size, items_ptr, 0}) ==
+              rex::kernel::X_ERROR_SUCCESS);
+      CHECK(c.Load32(items_ptr) == 1);
+      CHECK(c.Load32(buffer) == id);
+      const u32 texts = buffer + kAchievementEntrySize;
+      const auto label = GuestText(c, c.Load32(buffer + 4), texts, buffer + size);
+      const auto description = GuestText(c, c.Load32(buffer + 8), texts, buffer + size);
+      const auto unachieved = GuestText(c, c.Load32(buffer + 12), texts, buffer + size);
+      CHECK(label == u"Label " + std::u16string(1, static_cast<char16_t>(u'0' + id)));
+      CHECK(description.size() > 90);
+      CHECK(unachieved.size() > 90);
+      CHECK(WholeCharacters(description));
+      CHECK(WholeCharacters(unachieved));
+    }
+    CHECK(c.XAM("XamEnumerate", {handle, 0, buffer, size, items_ptr, 0}) ==
+          rex::kernel::X_ERROR_NO_MORE_FILES);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("enumerate: a long achievement text uses the room its neighbours leave",
+              "[kernel][enumerate][achievements]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    rex::Achievement wordy;
+    wordy.id = 1;
+    wordy.label = "Wordy";
+    wordy.description = std::string(300, 'a');
+    wordy.unachieved_description = "short";
+    rex::Achievement terse;
+    terse.id = 2;
+    terse.label = "Terse";
+    terse.description = "b";
+    terse.unachieved_description = "c";
+    rex::xam::CurrentXAM().GetAchievementManager().ReplaceAchievements({wordy, terse});
+    const u32 size_ptr = c.Alloc(4);
+    const u32 handle_ptr = c.Alloc(4);
+    REQUIRE(c.XAM("XamUserCreateAchievementEnumerator",
+                  {0, 0, 0, 0xFFFFFFFF, 0, 2, size_ptr, handle_ptr}) == 0);
+    const u32 size = c.Load32(size_ptr);
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 buffer = c.Alloc(size);
+    const u32 items_ptr = c.Alloc(4);
+    REQUIRE(c.XAM("XamEnumerate", {handle, 0, buffer, size, items_ptr, 0}) ==
+            rex::kernel::X_ERROR_SUCCESS);
+    REQUIRE(c.Load32(items_ptr) == 2);
+    const u32 texts = buffer + 2 * kAchievementEntrySize;
+    CHECK(GuestText(c, c.Load32(buffer + 8), texts, buffer + size).size() == 300);
+    CHECK(GuestText(c, c.Load32(buffer + kAchievementEntrySize + 12), texts, buffer + size) == u"c");
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
   });
 }

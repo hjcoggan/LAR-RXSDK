@@ -492,13 +492,25 @@ class AchievementItemList {
     auto string_buffer =
         StringBuffer{buffer_ptr + static_cast<u32>(string_offset), &buffer_data[string_offset],
                      count * X_ACHIEVEMENT_DETAILS::kStringBufferSize};
+    // The entries of one read share the room. Each keeps at least its own share of it, or all of its
+    // texts if those are shorter, and may use what the entries after it leave.
+    size_t kept_for_later = 0;
+    for (size_t i = 1; i < count; ++i) {
+      kept_for_later += RoomWanted(items_[current_item_ + i]);
+    }
     for (size_t i = 0; i < count; ++i, ++current_item_) {
       const auto& item = items_[current_item_];
+      if (i) {
+        kept_for_later -= RoomWanted(item);
+      }
+      const Lengths lengths = Fit(item, string_buffer.remaining_bytes - kept_for_later);
       details[i].id = item.id;
-      details[i].label_ptr = !!(flags_ & 1) ? AppendString(string_buffer, item.label) : 0;
+      details[i].label_ptr =
+          !!(flags_ & 1) ? AppendString(string_buffer, item.label, lengths.label) : 0;
       details[i].description_ptr =
-          !!(flags_ & 2) ? AppendString(string_buffer, item.description) : 0;
-      details[i].unachieved_ptr = !!(flags_ & 4) ? AppendString(string_buffer, item.unachieved) : 0;
+          !!(flags_ & 2) ? AppendString(string_buffer, item.description, lengths.description) : 0;
+      details[i].unachieved_ptr =
+          !!(flags_ & 4) ? AppendString(string_buffer, item.unachieved, lengths.unachieved) : 0;
       details[i].image_id = item.image_id;
       details[i].gamerscore = item.gamerscore;
       details[i].unlock_time.unk_0 = item.unlock_time.unk_0;
@@ -520,15 +532,55 @@ class AchievementItemList {
     size_t remaining_bytes;
   };
 
-  u32 AppendString(StringBuffer& sb, const std::u16string_view string) {
-    size_t count = string.length() + 1;
-    size_t size = count * sizeof(char16_t);
-    if (size > sb.remaining_bytes) {
-      REX_ASSERT_ALWAYS();
-      return 0;
+  /** Characters to write of each text of one entry, without the terminators. */
+  struct Lengths {
+    size_t label;
+    size_t description;
+    size_t unachieved;
+  };
+
+  size_t BytesNeeded(const AchievementDetails& item) const {
+    size_t units = 0;
+    if (flags_ & 1) units += item.label.size() + 1;
+    if (flags_ & 2) units += item.description.size() + 1;
+    if (flags_ & 4) units += item.unachieved.size() + 1;
+    return units * sizeof(char16_t);
+  }
+
+  size_t RoomWanted(const AchievementDetails& item) const {
+    return std::min(BytesNeeded(item), X_ACHIEVEMENT_DETAILS::kStringBufferSize);
+  }
+
+  /**
+   * The label first, then the two descriptions in equal halves, either one taking what the other does
+   * not need. Every text asked for keeps the room of its terminator.
+   */
+  Lengths Fit(const AchievementDetails& item, size_t room) const {
+    Lengths lengths{item.label.size(), item.description.size(), item.unachieved.size()};
+    if (BytesNeeded(item) <= room) {
+      return lengths;
     }
+    const size_t terminators = !!(flags_ & 1) + !!(flags_ & 2) + !!(flags_ & 4);
+    size_t left = room / sizeof(char16_t) - terminators;
+    lengths.label = (flags_ & 1) ? std::min(lengths.label, left) : 0;
+    left -= lengths.label;
+    const size_t description = (flags_ & 2) ? lengths.description : 0;
+    const size_t unachieved = (flags_ & 4) ? lengths.unachieved : 0;
+    lengths.description =
+        std::min(description, std::max(left / 2, left - std::min(unachieved, left)));
+    lengths.unachieved = std::min(unachieved, left - lengths.description);
+    return lengths;
+  }
+
+  u32 AppendString(StringBuffer& sb, const std::u16string_view string, size_t length) {
+    // Never half of a surrogate pair.
+    if (length && length < string.size() && string[length - 1] >= 0xD800 &&
+        string[length - 1] <= 0xDBFF) {
+      --length;
+    }
+    const size_t size = (length + 1) * sizeof(char16_t);
     auto ptr = sb.ptr;
-    rex::string::CopyAndSwapTruncating(reinterpret_cast<char16_t*>(sb.data), string, count);
+    rex::string::CopyAndSwapTruncating(reinterpret_cast<char16_t*>(sb.data), string, length + 1);
     sb.ptr += static_cast<u32>(size);
     sb.data += size;
     sb.remaining_bytes -= size;
