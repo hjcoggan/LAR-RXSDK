@@ -29,6 +29,9 @@
 #include "temp_folder.h"
 #include "file_text.h"
 #include "kernel/title_state.h"
+#include "kernel/kernel_fixture.h"
+#include "xam/app/xam_apps.h"
+#include "xam/xam_state.h"
 
 namespace {
 
@@ -272,4 +275,65 @@ REX_TEST_CASE("dropping the guard unsubscribes the notification callback", "[xam
   CHECK(manager.UnlockAchievement(1, rex::xam::AchievementNotification::kShow) ==
         rex::xam::AchievementUnlockResult::kUnlocked);
   CHECK(notification_count == 0);
+}
+
+REX_TEST_CASE("a metadata file with only texts keeps the title's gamerscore and image",
+              "[xam][achievements]") {
+  rex::test::TempFolder temp("rex_achievement_metadata_");
+  const auto metadata_path = temp.path / "achievements.toml";
+  WriteText(metadata_path, R"(
+[[achievements]]
+id = 1
+label = "Other words"
+)");
+
+  rex::xam::AchievementManager manager;
+  manager.ReplaceAchievements({BuildAchievement(1, "Embedded")});
+  REQUIRE(manager.LoadMetadataFile(metadata_path).has_value());
+
+  const auto achievements = manager.ListAchievements();
+  REQUIRE(achievements.size() == 1);
+  CHECK(achievements[0].label == "Other words");
+  CHECK(achievements[0].description == "Unlocked");
+  CHECK(achievements[0].unachieved_description == "Locked");
+  CHECK(achievements[0].image_id == 101);
+  CHECK(achievements[0].gamerscore == 10);
+}
+
+REX_TEST_CASE("an achievement the title writes is listed as unlocked, now and after a restart",
+              "[xam][achievements]") {
+  rex::test::TempFolder temp("rex_achievement_write_");
+  const auto save_path = temp.path / "unlocks.toml";
+
+  rex::xam::AchievementManager manager;
+  manager.SetUnlockSavePath(save_path);
+  manager.ReplaceAchievements({BuildAchievement(5, "Five"), BuildAchievement(6, "Six")});
+
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([&](rex::test::Caller& c) {
+    rex::xam::apps::XGIApp app(rex::xam::CurrentTitle(), manager);
+    // {count, entries}, one entry being {user index, achievement id}.
+    const u32 entries = c.Alloc(8);
+    c.Store32(entries, 0);
+    c.Store32(entries + 4, 5);
+    const u32 args = c.Alloc(8);
+    c.Store32(args, 1);
+    c.Store32(args + 4, entries);
+    CHECK(app.DispatchMessageSync(0x000B0008, args, 8) == rex::kernel::X_E_SUCCESS);
+  });
+
+  rex::xam::AchievementManager restarted;
+  restarted.ReplaceAchievements({BuildAchievement(5, "Five"), BuildAchievement(6, "Six")});
+  restarted.SetUnlockSavePath(save_path);
+  restarted.LoadUnlockState();
+
+  for (const rex::xam::AchievementManager* current : {&manager, &restarted}) {
+    const auto achievements = current->ListAchievements();
+    REQUIRE(achievements.size() == 2);
+    CHECK(achievements[0].unlocked);
+    CHECK(achievements[0].unlock_time != 0);
+    CHECK(achievements[0].GetDescription() == "Unlocked");
+    CHECK_FALSE(achievements[1].unlocked);
+    CHECK(achievements[1].unlock_time == 0);
+  }
 }

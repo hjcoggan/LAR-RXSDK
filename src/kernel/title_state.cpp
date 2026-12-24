@@ -592,6 +592,9 @@ Result<void> TitleState::LoadXEXImage(const std::string_view module_path) {
   }
 
   SetExecutableModule(handle);
+  // Here and not on every SetExecutableModule: the launch sets the module again, after the host has
+  // added its own achievement data, and reading the table again would throw that away.
+  LoadAchievements();
   XEXOptExecutionInfo* execution_info = nullptr;
   module->OptHeader(kXEXHeaderExecutionInfo, &execution_info);
   const u32 media_id = execution_info ? static_cast<u32>(execution_info->media_id) : 0;

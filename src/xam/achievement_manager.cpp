@@ -97,15 +97,35 @@ Result<void> AchievementManager::LoadMetadataFile(const std::filesystem::path& p
         continue;
       }
 
+      // A field the file leaves out keeps what the title's own table said for this
+      // achievement: a file with only texts must not take the gamerscore away.
       Achievement info;
       info.id = static_cast<u32>((*entry)["id"].value_or<i64>(0));
-      info.label = (*entry)["label"].value_or<std::string>("");
-      info.description = (*entry)["description"].value_or<std::string>("");
-      info.unachieved_description = (*entry)["unachieved_description"].value_or<std::string>("");
-      info.icon_path = (*entry)["icon_path"].value_or<std::string>("");
-      info.image_id = static_cast<u32>((*entry)["image_id"].value_or<i64>(0));
-      info.gamerscore = static_cast<u32>((*entry)["gamerscore"].value_or<i64>(0));
-      info.flags = static_cast<u32>((*entry)["flags"].value_or<i64>(0));
+      {
+        std::lock_guard lock(mutex_);
+        const auto existing = std::ranges::find(
+            achievements_, info.id, [](const Achievement& current) { return current.id; });
+        if (existing != achievements_.end()) {
+          info = *existing;
+        }
+      }
+      const auto text = [&](const char* key, std::string& field) {
+        if (auto value = (*entry)[key].value<std::string>()) {
+          field = std::move(*value);
+        }
+      };
+      const auto number = [&](const char* key, u32& field) {
+        if (auto value = (*entry)[key].value<i64>()) {
+          field = static_cast<u32>(*value);
+        }
+      };
+      text("label", info.label);
+      text("description", info.description);
+      text("unachieved_description", info.unachieved_description);
+      text("icon_path", info.icon_path);
+      number("image_id", info.image_id);
+      number("gamerscore", info.gamerscore);
+      number("flags", info.flags);
       if (RegisterAchievement(std::move(info))) {
         ++loaded;
       }
@@ -120,7 +140,14 @@ Result<void> AchievementManager::LoadMetadataFile(const std::filesystem::path& p
 
 std::vector<Achievement> AchievementManager::ListAchievements() const {
   std::lock_guard lock(mutex_);
-  return achievements_;
+  std::vector<Achievement> result = achievements_;
+  // The catalog says what exists; what the player has earned is kept apart from it.
+  for (Achievement& achievement : result) {
+    const auto unlock = unlocked_achievements_.find(achievement.id);
+    achievement.unlocked = unlock != unlocked_achievements_.end();
+    achievement.unlock_time = achievement.unlocked ? unlock->second : 0;
+  }
+  return result;
 }
 
 rex::xam::AchievementUnlockResult AchievementManager::UnlockAchievement(

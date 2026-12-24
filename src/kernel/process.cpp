@@ -380,8 +380,6 @@ void kernel::TitleState::SetExecutableModule(X_HANDLE module_handle) {
   }
 
   dispatcher_->Start();
-
-  LoadAchievements();
 }
 
 void kernel::TitleState::TerminateTitle() {

@@ -46,6 +46,7 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/module.h>
 #include <rex/setting.h>
+#include <rex/xam/achievement_manager.h>
 
 #include "base/module_loader.h"
 
@@ -262,6 +263,32 @@ REX_TEST_CASE_METHOD(Fixture, "launch attaches every system", "[kernel][title]")
     CHECK(g_counts.graphics_detach == 1);
     CHECK_FALSE(title.IsLoaded());
     CHECK_FALSE(title.IsRunning());
+  };
+  REQUIRE(app.Start());
+  CHECK(app.Finish() == 0);
+}
+
+REX_TEST_CASE_METHOD(Fixture, "launch keeps the achievement data the host added after load",
+                     "[kernel][title][achievements]") {
+  LaunchApp app;
+  app.body = [](LaunchApp&) {
+    rex::kernel::RecompiledModule title_code("test_code",
+                                             rex::test::MakeTitleImage(rex::test::kReturningEntry));
+    rex::kernel::TitleRuntime title;
+    rex::test::UseImage(title, title_code);
+    REQUIRE(title.Load());
+    rex::Achievement added;
+    added.id = 7;
+    added.label = "Added by the host";
+    added.gamerscore = 50;
+    REQUIRE(title.GetAchievementManager().RegisterAchievement(added));
+    REQUIRE(title.Launch());
+    const auto achievements = title.GetAchievementManager().ListAchievements();
+    CHECK(std::ranges::any_of(achievements, [](const rex::Achievement& info) {
+      return info.id == 7 && info.gamerscore == 50;
+    }));
+    CHECK(WaitFor([] { return rex::test::g_entry.finished == 1; }));
+    title.Unload(rex::kernel::TitleUnloadReason::kTitleExit);
   };
   REQUIRE(app.Start());
   CHECK(app.Finish() == 0);
