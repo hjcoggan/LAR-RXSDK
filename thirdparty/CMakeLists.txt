@@ -179,6 +179,9 @@ set(SPDLOG_INSTALL OFF)
 set(SPDLOG_SYSTEM_INCLUDES ON)
 add_subdirectory(spdlog)
 target_compile_options(spdlog PRIVATE -w)
+# rexbase keeps spdlog to itself: a program may hold another spdlog (a Vulkan layer linked to the
+# system's libspdlog), and the loader would bind that one's calls to ours.
+set_target_properties(spdlog PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 # disasm - PowerPC disassembler (existing local library)
 add_subdirectory(disasm)
