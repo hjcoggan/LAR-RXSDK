@@ -46,6 +46,9 @@ namespace {
 
 constexpr u32 kRumbleDurationMs = 0xFFFF;
 constexpr size_t kMaxEventsBeforeFlush = 64;
+// A connected pad that would not open is tried again this many times, this far apart.
+constexpr int kOpenRetries = 5;
+constexpr u64 kOpenRetryMs = 1000;
 
 constexpr u8 kSubtypeGamepad = 0x01;
 constexpr u8 kSubtypeWheel = 0x02;
@@ -58,6 +61,12 @@ constexpr u8 kSubtypeArcadePad = 0x13;
 constexpr u16 kCapsWireless = 0x0002;
 constexpr u16 kCapsNoNavigation = 0x0010;
 constexpr u16 kSupportedButtons = 0xF3FF | kPadGuide;
+
+// The events after which the set of pads may differ. A removal can bring only the joystick one.
+bool IsDeviceEvent(u32 type) {
+  return type == SDL_EVENT_JOYSTICK_ADDED || type == SDL_EVENT_JOYSTICK_REMOVED ||
+         type == SDL_EVENT_GAMEPAD_ADDED || type == SDL_EVENT_GAMEPAD_REMOVED;
+}
 
 Error NotConnected() {
   return Error(ErrorCategory::kNotFound, "the pad disconnected");
@@ -186,6 +195,11 @@ struct SDL3InputDriver::State {
   std::mutex mutex;
   std::vector<Controller> controllers;
   u64 next_id = 1;
+  int open_retries = 0;  // left for the pads present now; guarded by mutex
+  // Set when the controllers must be compared with SDL's list at the next drain.
+  std::atomic<bool> reconcile_due{false};
+  // SDL_GetTicks of the next try to open a pad that failed, 0 for none.
+  std::atomic<u64> retry_at_ms{0};
 
   std::atomic<bool> events_up{false};
   std::atomic<bool> gamepad_up{false};
@@ -205,6 +219,8 @@ struct SDL3InputDriver::State {
   void OnJoystickAddedLocked(const SDL_Event& event);
   void OnGamepadAddedLocked(const SDL_Event& event);
   void OnGamepadRemovedLocked(const SDL_Event& event);
+  bool OpenLocked(SDL_JoystickID instance);
+  void ReconcileLocked();
   void OnAxisLocked(const SDL_Event& event);
   void OnButtonLocked(const SDL_Event& event);
   Controller* FindByInstance(SDL_JoystickID instance);
@@ -237,7 +253,7 @@ void SDL3InputDriver::State::HandleEvent(const SDL_Event& event) {
     pending.push_back(event);
   }
   // After the push, so whoever sees the new revision also finds the event when it enumerates.
-  if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+  if (IsDeviceEvent(event.type)) {
     ++revision;
   }
 }
@@ -249,10 +265,50 @@ std::unique_lock<std::mutex> SDL3InputDriver::State::DrainAndLock() {
     events.swap(pending);
   }
   std::unique_lock<std::mutex> guard(mutex);
+  bool devices_changed = false;
   for (const SDL_Event& event : events) {
+    devices_changed |= IsDeviceEvent(event.type);
     ProcessEventLocked(event);
   }
+  if (devices_changed) {
+    open_retries = kOpenRetries;
+  }
+  if (reconcile_due.exchange(false) || devices_changed) {
+    ReconcileLocked();
+  }
   return guard;
+}
+
+// The events say what changed; SDL's list says what is there. An event can name a pad that is gone
+// again by the time it is handled, a removal can come without GAMEPAD_REMOVED (SDL sends none when
+// it can no longer tell that the device was a gamepad) and an open can fail, so after any change the
+// controllers are matched against the list. SDL leaves ignored devices out of it.
+void SDL3InputDriver::State::ReconcileLocked() {
+  if (!gamepad_up) {
+    return;
+  }
+  std::erase_if(controllers, [](const Controller& controller) {
+    if (SDL_GamepadConnected(controller.sdl)) {
+      return false;
+    }
+    REXHID_INFO("SDL: closing a gamepad that is no longer connected");
+    SDL_CloseGamepad(controller.sdl);
+    return true;
+  });
+  bool failed = false;
+  int count = 0;
+  if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
+    for (int i = 0; i < count; ++i) {
+      failed |= !OpenLocked(ids[i]);
+    }
+    SDL_free(ids);
+  }
+  if (failed && open_retries > 0) {
+    --open_retries;
+    retry_at_ms = SDL_GetTicks() + kOpenRetryMs;
+  } else {
+    retry_at_ms = 0;
+  }
 }
 
 void SDL3InputDriver::State::ProcessEventLocked(const SDL_Event& event) {
@@ -294,18 +350,27 @@ void SDL3InputDriver::State::OnJoystickAddedLocked(const SDL_Event& event) {
 }
 
 void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
-  SDL_Gamepad* gamepad = SDL_OpenGamepad(event.gdevice.which);
+  OpenLocked(event.gdevice.which);
+}
+
+// Opens a pad once: SDL or the application can announce the same instance twice, and a second entry
+// would outlive the removal. False when the open failed.
+bool SDL3InputDriver::State::OpenLocked(SDL_JoystickID instance) {
+  if (FindByInstance(instance)) {
+    return true;
+  }
+  SDL_Gamepad* gamepad = SDL_OpenGamepad(instance);
   if (!gamepad) {
     REXHID_WARN("SDL: cannot open gamepad: {}", SDL_GetError());
-    return;
+    return false;
   }
   Controller controller;
   controller.sdl = gamepad;
   controller.id = PadDeviceID{next_id++};
   controller.xinput_slot = GetXInputSlot(gamepad);
-  REXHID_DEBUG("SDL GamepadAdded: \"{}\", VendorID(0x{:04X}), ProductID(0x{:04X}), slot {}",
-               SDL_GetGamepadName(gamepad), SDL_GetGamepadVendor(gamepad),
-               SDL_GetGamepadProduct(gamepad), controller.xinput_slot);
+  REXHID_INFO("SDL GamepadAdded: \"{}\", instance {}, VendorID(0x{:04X}), ProductID(0x{:04X}), slot {}",
+              SDL_GetGamepadName(gamepad), instance, SDL_GetGamepadVendor(gamepad),
+              SDL_GetGamepadProduct(gamepad), controller.xinput_slot);
   if (controller.xinput_slot < 0 && SDL_GetGamepadPlayerIndex(gamepad) < 0) {
     i32 free_index = 0;
     while (std::ranges::any_of(controllers, [free_index](const Controller& other) {
@@ -316,6 +381,7 @@ void SDL3InputDriver::State::OnGamepadAddedLocked(const SDL_Event& event) {
     SDL_SetGamepadPlayerIndex(gamepad, free_index);
   }
   controllers.push_back(controller);
+  return true;
 }
 
 void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
@@ -324,6 +390,7 @@ void SDL3InputDriver::State::OnGamepadRemovedLocked(const SDL_Event& event) {
     REXHID_WARN("SDL GamepadRemoved: ignored, instance {} not in use.", event.gdevice.which);
     return;
   }
+  REXHID_INFO("SDL GamepadRemoved: instance {}", event.gdevice.which);
   SDL_CloseGamepad(controller->sdl);
   controllers.erase(controllers.begin() + (controller - controllers.data()));
 }
@@ -519,6 +586,8 @@ Result<void> SDL3InputDriver::Initialize(IDriverContext& context) {
           return;
         }
         state->gamepad_up = true;
+        // Pads that were there already, in case someone else had started the gamepad layer.
+        state->reconcile_due = true;
         ++state->revision;
 
         if (!mappings.empty()) {
@@ -591,6 +660,13 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
     return 0;
   }
   state_->RefreshJoysticks(state_);
+  // A retry is due: move the revision so the pads are enumerated, which makes the try.
+  u64 retry_at = state_->retry_at_ms.load(std::memory_order_relaxed);
+  if (retry_at != 0 && SDL_GetTicks() >= retry_at &&
+      state_->retry_at_ms.compare_exchange_strong(retry_at, 0)) {
+    state_->reconcile_due = true;
+    ++state_->revision;
+  }
   return state_->revision.load();
 }
 
