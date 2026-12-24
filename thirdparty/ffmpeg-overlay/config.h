@@ -6,6 +6,8 @@
  * stream plays as silence. The sources are compiled on every platform already.
  *
  * Only comments and preprocessor lines here, because the assembly sources include this too.
+ *
+ * LGPL-2.1-or-later, as FFmpeg.
  */
 #ifndef REX_FFMPEG_OVERLAY_CONFIG_H
 #define REX_FFMPEG_OVERLAY_CONFIG_H
