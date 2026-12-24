@@ -337,3 +337,23 @@ REX_TEST_CASE("an achievement the title writes is listed as unlocked, now and af
     CHECK(achievements[1].unlock_time == 0);
   }
 }
+
+REX_TEST_CASE("an unlock save that does not parse is kept beside the new one",
+              "[xam][achievements]") {
+  rex::test::TempFolder temp("rex_achievement_bad_");
+  const auto save_path = temp.path / "unlocks.toml";
+  const std::string damaged = "[unlocked.3]\nfiletime = 1\n[unlocked.4\n";
+  WriteText(save_path, damaged);
+
+  rex::xam::AchievementManager manager;
+  manager.ReplaceAchievements({BuildAchievement(5, "Five")});
+  manager.SetUnlockSavePath(save_path);
+  manager.LoadUnlockState();
+  REQUIRE(manager.UnlockAchievement(5, rex::xam::AchievementNotification::kSuppress) ==
+          rex::xam::AchievementUnlockResult::kUnlocked);
+
+  std::ifstream kept(temp.path / "unlocks.toml.bad", std::ios::binary);
+  const std::string copy{std::istreambuf_iterator<char>(kept), std::istreambuf_iterator<char>()};
+  CHECK(copy == damaged);
+  CHECK(std::filesystem::exists(save_path));
+}

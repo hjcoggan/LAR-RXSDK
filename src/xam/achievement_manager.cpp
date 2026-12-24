@@ -266,6 +266,7 @@ void AchievementManager::LoadUnlockState() {
   } catch (const std::exception& error) {
     REXSYS_WARN("Failed to parse unlock save {}: {}", rex::string::PathToUTF8(save_path),
                 error.what());
+    KeepUnreadableSave(save_path);
     return;
   }
 
@@ -274,6 +275,22 @@ void AchievementManager::LoadUnlockState() {
                  rex::string::PathToUTF8(save_path));
     SaveUnlockState();
   }
+}
+
+void AchievementManager::KeepUnreadableSave(const std::filesystem::path& save_path) {
+  // The next unlock writes a new file over this one, so what it holds is set aside first.
+  std::filesystem::path copy = save_path;
+  copy += ".bad";
+  std::error_code ec;
+  std::filesystem::copy_file(save_path, copy, std::filesystem::copy_options::overwrite_existing, ec);
+  if (ec) {
+    REXSYS_WARN("achievement unlocks are not saved, no copy of the unreadable file, {}",
+                ec.message());
+    std::lock_guard lock(mutex_);
+    unlock_save_path_.clear();
+    return;
+  }
+  REXSYS_WARN("The unreadable unlock save is kept as {}", rex::string::PathToUTF8(copy));
 }
 
 void AchievementManager::SaveUnlockState() const {

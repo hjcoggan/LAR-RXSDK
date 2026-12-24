@@ -54,6 +54,9 @@ class AchievementManager final : public rex::xam::IAchievementManager {
  private:
   static u64 GetCurrentFileTime();
 
+  /** Copies an unlock save that does not parse to <name>.bad; without the copy nothing is saved. */
+  void KeepUnreadableSave(const std::filesystem::path& save_path);
+
   void DispatchCallbacks(const std::unordered_map<u64, rex::xam::AchievementCallback>& callbacks,
                          const rex::xam::AchievementEvent& event) const;
 
