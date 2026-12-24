@@ -59,7 +59,7 @@ u32 XamContentResolve_entry([[maybe_unused]] u32 user_index,
   return kernel::X_ERROR_NOT_FOUND;
 }
 
-u32 XamContentCreateEnumerator_entry([[maybe_unused]] u32 user_index, u32 device_id,
+u32 XamContentCreateEnumerator_entry(u32 user_index, u32 device_id,
                                      u32 content_type, [[maybe_unused]] u32 content_flags,
                                      u32 items_per_enumerate, MappedU32 buffer_size_ptr,
                                      MappedU32 handle_out) {
@@ -103,7 +103,15 @@ u32 XamContentCreateEnumerator_entry([[maybe_unused]] u32 user_index, u32 device
 
   if (!device_info || device_info->device_id == rex::xam::DummyDeviceID::kODD) {}
 
-  REXXAM_DEBUG("XamContentCreateEnumerator: added {} items to enumerator", items.GetItemCount());
+  // At the normal level for saved games: a report of a save the title does not load has to show
+  // whether it was listed at all. No names or paths.
+  if (static_cast<rex::kernel::XContentType>(content_type) ==
+      rex::kernel::XContentType::kSavedGame) {
+    REXXAM_INFO("content: {} saved game(s) listed for user {}", items.GetItemCount(),
+                static_cast<u32>(user_index));
+  } else {
+    REXXAM_DEBUG("XamContentCreateEnumerator: added {} items to enumerator", items.GetItemCount());
+  }
 
   kernel::X_HANDLE handle = kernel::kXInvalidHandleValue;
   auto result = CreateEnumerator(
@@ -248,6 +256,22 @@ u32 CreateAndMountContent(MappedString root_name, MappedVoid content_data_ptr,
         content_license = *opened;
       }
       result = kernel::ToXResult(opened);
+    }
+
+    // OPEN_EXISTING and OPEN_ALWAYS are how a title reads a save. The file name is the title's own.
+    if (content_data.content_type == rex::kernel::XContentType::kSavedGame &&
+        ((flags & 0xF) == 3 || (flags & 0xF) == 4)) {
+      const auto file_name = content_data.GetFileName();
+      if (disposition == DispositionState::kOpen && result == kernel::X_ERROR_SUCCESS) {
+        REXXAM_INFO("content: saved game '{}' opened", file_name);
+      } else if (disposition == DispositionState::kOpen) {
+        REXXAM_WARN("content: saved game '{}' not opened, error {:08X}", file_name,
+                    static_cast<u32>(result));
+      } else {
+        REXXAM_WARN("content: saved game '{}' not opened, this profile has no usable save of that "
+                    "name",
+                    file_name);
+      }
     }
 
     if (license_mask_ptr && result == kernel::X_ERROR_SUCCESS) {
