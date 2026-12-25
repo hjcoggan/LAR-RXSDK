@@ -857,13 +857,26 @@ std::vector<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(
     kernel::XCONTENT_AGGREGATE_DATA content_data{};
     if (auto header =
             ReadContentHeaderFile(rex::string::PathToUTF8(name), xuid, title_id, content_type)) {
-      // A title finds its save by the listed file name, and opening it goes to the folder of that
-      // name. A header that names another file (copied with a save from elsewhere, or damaged)
-      // would hide the save that is in the folder, so the folder's name wins.
-      if (content_type == rex::kernel::XContentType::kSavedGame &&
-          !rex::string::utf8_equal_case(header->GetFileName(), rex::string::PathToUTF8(name))) {
-        REXSYS_WARN("content: a saved game's header names another file; listed by its folder");
-        header->SetFileName(rex::string::PathToUTF8(name));
+      if (content_type == rex::kernel::XContentType::kSavedGame) {
+        // A title finds its save by the listed file name, compared byte for byte, and opening it
+        // goes to the folder of that name. A header copied with a save from elsewhere, or damaged,
+        // must not hide the save that is in the folder: the folder says what and where it is.
+        const std::string folder = rex::string::PathToUTF8(name);
+        const std::string named = header->GetFileName();
+        header->device_id = device_id;
+        if (rex::string::utf8_equal_case(named, folder)) {
+          // Also clears what follows the name in a header that does not end it properly.
+          header->SetFileName(named);
+          // The two differ in capitals only, and nothing here says which one the title looks for,
+          // so it is given both. Either opens the same folder.
+          if (named != folder) {
+            result.emplace_back(*header);
+            header->SetFileName(folder);
+          }
+        } else {
+          REXSYS_WARN("content: a saved game's header names another file; listed by its folder");
+          header->SetFileName(folder);
+        }
       }
       result.emplace_back(*header);
     } else {
@@ -1006,6 +1019,22 @@ Result<kernel::XCONTENT_AGGREGATE_DATA> ContentManager::ReadContentHeaderFile(
 
   kernel::XCONTENT_AGGREGATE_DATA data;
   std::memcpy(&data, buffer.data(), buffer.size());
+  // A saved game's header is the record itself, with a license mask after it at most. Another
+  // program may have left a whole package header there, or one of another title or content type:
+  // nothing in such a file can be trusted, so the save is treated as having none.
+  if (content_type == rex::kernel::XContentType::kSavedGame) {
+    const u32 running =
+        title_id == kernel::kRunningTitleID ? this->GetTitleID() : static_cast<u32>(title_id);
+    const std::string_view magic(reinterpret_cast<const char*>(buffer.data()), 4);
+    const auto size = std::filesystem::file_size(header_file_path, ec);
+    if (ec || (size != kHeaderSize && size != kHeaderSize + sizeof(u32)) || magic == "CON " ||
+        magic == "LIVE" || magic == "PIRS" || data.content_type != content_type ||
+        data.title_id != running) {
+      REXSYS_WARN("content: a saved game's header is not one of this title's; it is not used");
+      return Err<kernel::XCONTENT_AGGREGATE_DATA>(
+          kernel::XResultError(kernel::X_ERROR_FILE_NOT_FOUND));
+    }
+  }
   // A header found under the local profile's directory belongs to this profile, whatever owner it
   // names: the legacy shared XUID (written before per profile XUIDs) or a XUID the profile had on
   // another PC (a front end may derive the XUID from a key kept outside the save folder). Report

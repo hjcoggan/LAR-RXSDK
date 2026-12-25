@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -795,8 +796,7 @@ REX_TEST_CASE("many saves keep one copy each and no extra kept files on disk", "
   });
 }
 
-REX_TEST_CASE("a saved game is listed by its folder when its header names another file",
-              "[xam][content]") {
+REX_TEST_CASE("a saved game is listed and opened whatever its header says", "[xam][content]") {
   KernelFixture fixture([](const fs::path& root) {
     WriteSave(PackagePath(root, LegacyProfileDir(), kSavedGameDir, kSaveName), "v1");
   });
@@ -809,18 +809,80 @@ REX_TEST_CASE("a saved game is listed by its folder when its header names anothe
                             rex::string::to_path(manager.ProfileDirName(xuid)) / kTitleDir /
                             "Headers" / kSavedGameDir /
                             rex::string::to_path(std::string(kSaveName) + ".header");
+    XCONTENT_AGGREGATE_DATA good{};
     {
-      std::fstream file(header, std::ios::binary | std::ios::in | std::ios::out);
-      REQUIRE(file);
-      XCONTENT_AGGREGATE_DATA data{};
-      REQUIRE(file.read(reinterpret_cast<char*>(&data), sizeof(data)));
-      data.SetFileName("other.sav");
-      file.seekp(0);
-      REQUIRE(file.write(reinterpret_cast<const char*>(&data), sizeof(data)));
+      std::ifstream file(header, std::ios::binary);
+      REQUIRE(file.read(reinterpret_cast<char*>(&good), sizeof(good)));
     }
-    const auto listed = manager.ListContent(1, xuid, XContentType::kSavedGame, kTitleId);
-    REQUIRE(listed.size() == 1);
-    CHECK(listed[0].GetFileName() == kSaveName);
+    // Writes the header as given, cut or padded to size, then lists and opens the save.
+    const auto check = [&](const XCONTENT_AGGREGATE_DATA& data, size_t size) {
+      std::string bytes(std::max(size, sizeof(data)), 'x');
+      std::memcpy(bytes.data(), &data, sizeof(data));
+      {
+        std::ofstream file(header, std::ios::binary | std::ios::trunc);
+        REQUIRE(file.write(bytes.data(), static_cast<std::streamsize>(size)));
+      }
+      const auto listed = manager.ListContent(1, xuid, XContentType::kSavedGame, kTitleId);
+      const auto found = std::ranges::find_if(listed, [](const XCONTENT_AGGREGATE_DATA& entry) {
+        return entry.GetFileName() == kSaveName;
+      });
+      REQUIRE(found != listed.end());
+      CHECK(found->device_id == 1u);
+      CHECK(found->content_type == XContentType::kSavedGame);
+      // A title is handed the XCONTENT_DATA part and opens with what it was handed.
+      XCONTENT_AGGREGATE_DATA handed(static_cast<const rex::kernel::XCONTENT_DATA&>(*found));
+      handed.title_id = kTitleId;  // the fixture runs no title
+      REQUIRE(manager.OpenContent("save", xuid, handed));
+      REQUIRE(manager.CloseContent("save"));
+    };
+
+    check(good, sizeof(good));
+    XCONTENT_AGGREGATE_DATA bad = good;
+    bad.SetFileName("other.sav");
+    check(bad, sizeof(bad));
+    bad = good;
+    std::string capitals(kSaveName);
+    std::ranges::transform(capitals, capitals.begin(),
+                           [](char ch) { return static_cast<char>(std::toupper(ch)); });
+    bad.SetFileName(capitals);
+    check(bad, sizeof(bad));
+    bad = good;
+    std::memset(bad.file_name_raw, 'a', sizeof(bad.file_name_raw));
+    bad.padding[0] = bad.padding[1] = 'a';
+    check(bad, sizeof(bad));
+    bad = good;
+    std::memset(bad.file_name_raw + std::string_view(kSaveName).size() + 1, 'a', 8);
+    check(bad, sizeof(bad));
+    bad = good;
+    bad.device_id = 7;
+    bad.content_type = XContentType::kMarketplaceContent;
+    bad.xuid = 0x1234;
+    bad.title_id = 0x1234;
+    check(bad, sizeof(bad));
+    check(good, sizeof(good) - 1);
+    check(good, sizeof(good) + 4);
+    check(good, sizeof(good) + 32);
+    check(good, 0);
+
+    // A whole package header, as another program leaves it, with a display name where a package
+    // header has it (0x411): nothing in it is used.
+    std::string package(0xA000, '\x5a');
+    std::memcpy(package.data(), "CON ", 4);
+    std::memcpy(package.data() + 0x411, good.display_name_raw.code_units,
+                sizeof(good.display_name_raw));
+    for (const size_t size : {size_t{4096}, package.size()}) {
+      {
+        std::ofstream file(header, std::ios::binary | std::ios::trunc);
+        REQUIRE(file.write(package.data(), static_cast<std::streamsize>(size)));
+      }
+      const auto listed = manager.ListContent(1, xuid, XContentType::kSavedGame, kTitleId);
+      REQUIRE(listed.size() == 1);
+      CHECK(listed[0].GetFileName() == kSaveName);
+      CHECK(listed[0].GetDisplayName() == rex::string::PathToUTF16(fs::path(kSaveName)));
+      CHECK(listed[0].content_type == XContentType::kSavedGame);
+      CHECK(listed[0].title_id == kTitleId);
+      CHECK(listed[0].xuid == xuid);
+    }
   });
 }
 
