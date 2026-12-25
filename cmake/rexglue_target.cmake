@@ -126,6 +126,7 @@ function (rexglue_cpu_flags out_var)
     UNIX
     AND NOT APPLE
     AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64"
+    AND NOT "${CMAKE_CXX_FLAGS}" MATCHES "-march="
   )
     list(APPEND flags -march=armv8-a)
   endif ()
